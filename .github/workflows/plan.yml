@@ -1,0 +1,71 @@
+name: plan
+
+# Poll-model trigger (no LLM runs here). Every 20 minutes during the day this workflow draws
+# today's random slot once, persists it on the `state` branch and, when the slot is due, fires
+# the Claude Code cloud scheduled task through its API endpoint. Without the two secrets below
+# every tick is a dry run.
+#
+# Secrets:   FACTORY_TRIGGER_URL, FACTORY_TRIGGER_TOKEN (scheduled-task endpoint + bearer token)
+# Variables: FACTORY_ENABLED=false stops the factory without a commit (kill switch)
+
+on:
+  schedule:
+    # 06:00-17:40 UTC covers the 08:00-18:00 Europe/Paris window both in winter (UTC+1) and
+    # in summer (UTC+2), plus catch-up ticks after the window closes.
+    - cron: "*/20 6-17 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Plan only, never fire the cloud session"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write # `sync push` writes to the `state` branch only and refuses main
+
+concurrency:
+  group: factory-plan
+  cancel-in-progress: false
+
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      FACTORY_ENABLED: ${{ vars.FACTORY_ENABLED }}
+      GIT_AUTHOR_NAME: github-actions[bot]
+      GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+      GIT_COMMITTER_NAME: github-actions[bot]
+      GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.11"
+
+      - name: Install runtime dependencies
+        run: uv sync --frozen --no-dev
+
+      - name: Pull factory state
+        run: uv run --no-sync python -m orchestrator sync pull
+
+      - name: Refresh the tech watch (at most every 12 hours)
+        continue-on-error: true
+        run: uv run --no-sync python -m orchestrator watch --max-age-hours 12
+
+      - name: Plan today's slot, fire the session when due
+        env:
+          FACTORY_TRIGGER_URL: ${{ secrets.FACTORY_TRIGGER_URL }}
+          FACTORY_TRIGGER_TOKEN: ${{ secrets.FACTORY_TRIGGER_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          args=(--sync)
+          if [ "${DRY_RUN:-false}" = "true" ]; then args+=(--dry-run); fi
+          uv run --no-sync python -m orchestrator trigger "${args[@]}"
+
+      - name: Push factory state
+        if: always()
+        run: |
+          uv run --no-sync python -m orchestrator sync push --message "chore(state): plan tick"

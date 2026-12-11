@@ -1,0 +1,9 @@
+#!/bin/sh
+# commit-msg hook installed by the daily run in every target repository clone.
+# Rejects any AI attribution (Co-Authored-By trailers, "Generated with" lines) in commit messages.
+msg_file="$1"
+if grep -qiE '^[[:space:]]*co-authored-by:|generated (with|by) (\[?claude|an? ai)|noreply@anthropic\.com' "$msg_file"; then
+    echo "commit-msg: AI attribution is not allowed in this repository; remove it and commit again." >&2
+    exit 1
+fi
+exit 0

@@ -30,7 +30,7 @@ Read the JSON printed by `next`:
 
 - `status` is `ready` or `resumed`: continue.
 - `status` is `no_task`: the orchestrator already recorded a skipped day. Run `uv run python -m orchestrator sync push`, then stop.
-- Any other status (`not_due`, `disabled`, `limit_reached`, `already_running`, `already_done`, `locked`, `refused`, `error`): stop immediately and change nothing.
+- Any other status (`not_due`, `disabled`, `limit_reached`, `already_running`, `already_done`, `already_failed`, `locked`, `refused`, `error`...): stop immediately and change nothing.
 
 Claim the run so a retried trigger cannot start a duplicate session:
 

@@ -81,7 +81,12 @@ class SyncResult:
 
 
 def merge_slot(local: Mapping[str, Any], remote: Mapping[str, Any]) -> dict[str, Any]:
-    """Most advanced status wins; two planned entries keep the first published draw."""
+    """Most advanced status wins; two planned entries keep the first published draw.
+
+    Idempotent: merging identical entries returns them unchanged (no spurious commits).
+    """
+    if local == remote:
+        return dict(local)
     rank_local = STATUS_RANK.get(str(local.get("status")), 0)
     rank_remote = STATUS_RANK.get(str(remote.get("status")), 0)
     if rank_local != rank_remote:
@@ -89,9 +94,11 @@ def merge_slot(local: Mapping[str, Any], remote: Mapping[str, Any]) -> dict[str,
     if rank_local == 0:
         first = min((local, remote), key=lambda slot: str(slot.get("drawn_at") or "~"))
         merged = dict(first)
-        merged["trigger_attempts"] = max(
-            int(local.get("trigger_attempts", 0) or 0), int(remote.get("trigger_attempts", 0) or 0)
-        )
+        if "trigger_attempts" in local or "trigger_attempts" in remote:
+            merged["trigger_attempts"] = max(
+                int(local.get("trigger_attempts", 0) or 0),
+                int(remote.get("trigger_attempts", 0) or 0),
+            )
         fired = [str(s["triggered_at"]) for s in (local, remote) if s.get("triggered_at")]
         if fired:
             merged["triggered_at"] = max(fired)
@@ -243,18 +250,23 @@ def _merge_into_worktree(git: Git, root: Path, ref: str, prefer: Prefer) -> list
 
 
 def _identity_env(git: Git) -> dict[str, str]:
-    """Neutral bot identity when none is configured (never a personal address)."""
-    author = git.run("var", "GIT_AUTHOR_IDENT", check=False)
-    committer = git.run("var", "GIT_COMMITTER_IDENT", check=False)
-    if author.returncode == 0 and committer.returncode == 0:
-        return {}
-    name, email = FALLBACK_IDENTITY
-    return {
-        "GIT_AUTHOR_NAME": name,
-        "GIT_AUTHOR_EMAIL": email,
-        "GIT_COMMITTER_NAME": name,
-        "GIT_COMMITTER_EMAIL": email,
+    """Explicit identity only: never let git guess ``user@hostname`` for a public branch.
+
+    An identity set through ``git config`` or ``GIT_*`` variables is kept; anything missing
+    falls back to a neutral bot identity on a reserved ``.invalid`` domain.
+    """
+    configured = {
+        "NAME": git.run("config", "--get", "user.name", check=False).stdout.strip(),
+        "EMAIL": git.run("config", "--get", "user.email", check=False).stdout.strip(),
     }
+    fallback = dict(zip(("NAME", "EMAIL"), FALLBACK_IDENTITY, strict=True))
+    env: dict[str, str] = {}
+    for role in ("AUTHOR", "COMMITTER"):
+        for field in ("NAME", "EMAIL"):
+            variable = f"GIT_{role}_{field}"
+            if not os.environ.get(variable, "").strip() and not configured[field]:
+                env[variable] = fallback[field]
+    return env
 
 
 def pull_state(

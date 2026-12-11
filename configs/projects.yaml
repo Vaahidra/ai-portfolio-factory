@@ -1,0 +1,43 @@
+# Portfolio repositories the factory works on.
+#
+# priority: 1 = highest, 5 = lowest (same convention as the (P1)..(P5) roadmap tags).
+# themes:   used in the brief to keep the work on-topic for the project.
+# roadmap:  path of the roadmap file inside the repository (default ROADMAP.md).
+# Optional keys: enabled (default true), base_branch (default from settings),
+#                local_roadmap (path relative to the factory root, offline development only).
+projects:
+  - name: agentic-workflow-engine
+    repo: Vaahidra/agentic-workflow-engine
+    priority: 1
+    themes: [agents, orchestration, tool-calling, durable-execution, mcp]
+    roadmap: ROADMAP.md
+
+  - name: advanced-rag-engine
+    repo: Vaahidra/advanced-rag-engine
+    priority: 1
+    themes: [rag, hybrid-search, reranking, vector-databases, retrieval-evaluation]
+    roadmap: ROADMAP.md
+
+  - name: secure-agent
+    repo: Vaahidra/secure-agent
+    priority: 2
+    themes: [agent-security, prompt-injection, sandboxing, guardrails, least-privilege]
+    roadmap: ROADMAP.md
+
+  - name: llm-evaluation-benchmark
+    repo: Vaahidra/llm-evaluation-benchmark
+    priority: 2
+    themes: [evaluation, benchmarks, llm-as-judge, regression-testing, metrics]
+    roadmap: ROADMAP.md
+
+  - name: foundation-models-chemistry
+    repo: Vaahidra/foundation-models-chemistry
+    priority: 3
+    themes: [chemistry, molecular-representations, rdkit, transformers, property-prediction]
+    roadmap: ROADMAP.md
+
+  - name: ai-engineering-lab
+    repo: Vaahidra/ai-engineering-lab
+    priority: 3
+    themes: [experiments, inference, serving, fine-tuning, local-models]
+    roadmap: ROADMAP.md

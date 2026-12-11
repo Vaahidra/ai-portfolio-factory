@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Secrets and local overrides (never committed)
+.env
+.env.*
+*.pem
+*.key
+
+# Runtime state lives on the `state` branch, never on `main`
+state/*
+!state/.gitkeep
+logs/*
+!logs/.gitkeep
+
+# Scratch clones of target repositories
+.work/
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/

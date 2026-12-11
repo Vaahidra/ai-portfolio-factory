@@ -1,0 +1,78 @@
+# AI Portfolio Factory: global settings.
+# Loaded and validated by orchestrator/config.py; an invalid value stops every command.
+
+# Kill switch. `false` stops every run and every trigger. The environment variable
+# FACTORY_ENABLED=false (for example a GitHub repository variable) can also disable
+# the factory without a commit; it can never re-enable it.
+enabled: true
+
+timezone: Europe/Paris
+
+# One start time per day, drawn uniformly at minute precision in [start, end).
+window:
+  start: "08:00"
+  end: "18:00"
+# Today's slot must be at least this far (time of day) from yesterday's slot.
+min_gap_minutes: 90
+
+# claude_code_session: the brief is executed by a Claude Code cloud session on the
+#                      Claude Max subscription quota (no API billing). Default.
+# anthropic_api:       metered API usage. Refused while the budgets below are 0.
+mode: claude_code_session
+model: claude-sonnet-5-5
+max_runtime_minutes: 45
+max_runs_per_day: 1
+
+# Who prepares the research notes embedded in the brief:
+# session (the cloud session itself) | ollama (local model) | anthropic_api (metered).
+research_provider: session
+
+budget:
+  # Hard ceilings for metered API usage, in EUR. 0 means "API mode refused".
+  api_daily_eur: 0
+  api_monthly_eur: 0
+  # Cost estimation, EUR per million tokens. Copy them from the official pricing page
+  # before enabling API mode; while they are 0 the API provider stays refused.
+  eur_per_mtok_in: 0
+  eur_per_mtok_out: 0
+
+selection:
+  weight_priority: 0.40     # project priority (1 = highest)
+  weight_completion: 0.35   # fewer roadmap tasks done = higher score
+  weight_recency: 0.25      # longer since last worked = higher score
+  recency_cap_days: 14      # recency saturates after this many days
+  repeat_window: 2          # projects worked in the last N runs get the penalty
+  repeat_penalty: 100.0     # large enough to act as a hard rule
+
+trigger:
+  # Fire the cloud session again if it never claimed the run after this delay.
+  retrigger_after_minutes: 60
+  max_attempts: 2
+
+github:
+  factory_repo: Vaahidra/ai-portfolio-factory
+  base_branch: main         # default base branch of the target repositories
+  state_branch: state       # factory state is pushed here, never to main
+  branch_prefix: factory/
+
+ollama:
+  base_url: http://localhost:11434
+  model: llama3.2
+  timeout_seconds: 120
+
+watch:
+  releases_per_repo: 3
+  max_lines: 40
+  repos:
+    - anthropics/claude-code
+    - modelcontextprotocol/python-sdk
+    - modelcontextprotocol/modelcontextprotocol
+    - qdrant/qdrant
+    - langchain-ai/langgraph
+    - run-llama/llama_index
+    - vllm-project/vllm
+    - ollama/ollama
+    - huggingface/transformers
+    - explodinggradients/ragas
+    - rdkit/rdkit
+    - pydantic/pydantic-ai

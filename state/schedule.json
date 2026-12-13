@@ -1,0 +1,14 @@
+{
+  "2026-12-13": {
+    "catch_up": true,
+    "claimed_at": "2026-12-13T17:52:11+00:00",
+    "drawn_at": "2026-12-13T17:52:11+00:00",
+    "note": "window closed before a slot was drawn: catch-up run",
+    "project": "agentic-workflow-engine",
+    "run_id": "20261213-1852",
+    "status": "running",
+    "task": "Checkpoint and resume: serialize `State` to JSON after each step through a `Checkpointer` protocol (file and in-memory backends) and resume a run from the last checkpoint",
+    "time": "18:52",
+    "updated_at": "2026-12-13T17:52:11+00:00"
+  }
+}

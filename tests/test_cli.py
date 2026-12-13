@@ -13,7 +13,10 @@ import yaml
 from agents.reviewer import PR_SECTIONS
 from orchestrator.cli import main, parse_now
 from orchestrator.config import FactoryPaths
+from orchestrator.trigger import TriggerReceipt
 from tests.conftest import PARIS, REPO_ROOT, roadmap_text
+
+SECRET = "routine-token-for-tests-only"
 
 
 @pytest.fixture
@@ -76,19 +79,97 @@ def test_full_day_through_the_cli(
     assert recorded["next_slot"]["date"] == "2026-12-12"
 
 
-def test_trigger_dry_run(
+def test_schedule_dry_run_reports_the_delay(
+    offline_root: FactoryPaths, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = str(offline_root.root)
+    code, result = run(capsys, "--root", root, "--now", "2026-12-11T07:05", "schedule", "--dry-run")
+    assert code == 0
+    assert result["status"] == "dry_run"
+    assert result["delay_minutes"] >= 55
+    assert result["expected_start"].startswith(f"2026-12-11T{result['time']}")
+
+
+def test_fire_without_secrets_is_a_dry_run(
     offline_root: FactoryPaths,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("FACTORY_TRIGGER_URL", raising=False)
-    monkeypatch.delenv("FACTORY_TRIGGER_TOKEN", raising=False)
-    code, result = run(
-        capsys, "--root", str(offline_root.root), "--now", "2026-12-11T19:00", "trigger"
+    monkeypatch.delenv("FACTORY_ROUTINE_ID", raising=False)
+    monkeypatch.setenv("FACTORY_TRIGGER_TOKEN", SECRET)
+    code = main(
+        [
+            "--root",
+            str(offline_root.root),
+            "--now",
+            "2026-12-11T12:00",
+            "fire",
+            "--date",
+            "2026-12-11",
+        ]
     )
+    captured = capsys.readouterr()
+    result = json.loads(captured.out)
     assert code == 0
     assert result["status"] == "dry_run"
-    assert result["slot"]["reason"] == "catch_up"
+    assert "not configured" in result["receipt"]["detail"]
+    assert SECRET not in captured.out + captured.err
+
+
+def test_fire_with_a_malformed_routine_id_never_prints_the_token(
+    offline_root: FactoryPaths,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FACTORY_ROUTINE_ID", "../../admin")
+    monkeypatch.setenv("FACTORY_TRIGGER_TOKEN", SECRET)
+    code = main(["--root", str(offline_root.root), "fire", "--date", "2026-12-11"])
+    captured = capsys.readouterr()
+    assert code == 1
+    assert json.loads(captured.out)["status"] == "error"
+    assert SECRET not in captured.out + captured.err
+
+
+def test_fire_then_the_session_claims_through_the_cli(
+    offline_root: FactoryPaths,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent: list[str] = []
+
+    class Routine:
+        name = "fake_routine"
+
+        def fire(self, text: str) -> TriggerReceipt:
+            sent.append(text)
+            return TriggerReceipt(self.name, True, 200, "session_01", "https://claude.ai/code/s")
+
+    monkeypatch.setattr("orchestrator.cli.routine_from_env", lambda: Routine())
+    root = str(offline_root.root)
+    code, fired = run(
+        capsys, "--root", root, "--now", "2026-12-11T12:00", "fire", "--date", "2026-12-11"
+    )
+    assert code == 0
+    assert fired["status"] == "fired"
+    assert "Ship the CLI" in sent[0]
+    code, claimed = run(capsys, "--root", root, "--now", "2026-12-11T12:02", "next")
+    assert code == 0
+    assert claimed["status"] == "ready"
+    assert claimed["run_id"] == fired["run_id"]
+    code, again = run(
+        capsys, "--root", root, "--now", "2026-12-11T12:03", "fire", "--date", "2026-12-11"
+    )
+    assert code == 3
+    assert again["status"] == "already_running"
+    assert len(sent) == 1
+
+
+def test_fire_rejects_a_malformed_date(
+    offline_root: FactoryPaths, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as exit_info:
+        main(["--root", str(offline_root.root), "fire", "--date", "tomorrow; rm -rf /"])
+    assert exit_info.value.code == 2
 
 
 def test_record_without_run_is_a_usage_error(
@@ -136,5 +217,6 @@ def test_module_entry_point() -> None:
         check=False,
     )
     assert completed.returncode == 0
-    for command in ("plan", "next", "record", "watch", "status", "trigger", "sync", "lint-pr"):
+    commands = ("plan", "next", "record", "watch", "status", "schedule", "fire", "sync", "lint-pr")
+    for command in commands:
         assert command in completed.stdout

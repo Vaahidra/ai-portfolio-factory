@@ -55,6 +55,8 @@ def template_context(run: RunContext, settings: Settings) -> dict[str, str]:
         "run_id": run.run_id,
         "project": run.project.name,
         "repo": run.project.repo,
+        "repo_owner": run.project.repo.split("/")[0],
+        "repo_name": run.project.repo.split("/")[-1],
         "base_branch": run.base_branch,
         "branch": run.branch,
         "task_title": task.title,

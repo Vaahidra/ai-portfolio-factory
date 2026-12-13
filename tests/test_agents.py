@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from datetime import date
 
 import pytest
@@ -107,6 +108,8 @@ class TestReviewer:
             "Co-Authored-By: Claude <noreply@anthropic.com>",
             "Generated with [Claude Code](https://claude.com/claude-code)",
             "\U0001f916 Generated with Claude Code",
+            "Claude-Session: abc123",
+            "https://claude.ai/code/session_01abc",
         ],
     )
     def test_ai_attribution_is_rejected(self, signature: str) -> None:
@@ -124,3 +127,29 @@ class TestReviewer:
         assert "ruff" in commands
         assert "pytest" in commands
         assert "{" + "base}" not in commands
+
+
+class TestPromptsRestOnly:
+    """The cloud session rejects GraphQL: prompts must use REST (`gh api`) and plain git."""
+
+    @pytest.mark.parametrize(
+        "name", ["daily_run.md", "researcher.md", "developer.md", "reviewer.md"]
+    )
+    def test_no_graphql_gh_commands(self, name: str) -> None:
+        text = (PROMPTS / name).read_text(encoding="utf-8")
+        commands = [
+            line for line in text.splitlines() if re.search(r"(^|[\s`$(])gh (pr|issue|repo) ", line)
+        ]
+        # Mentions that tell the agent *not* to use them are allowed on prose lines only.
+        assert all("fail" in c or "never" in c.lower() or "no gh" in c for c in commands), commands
+
+    def test_pr_creation_uses_rest_and_identity_is_set(self) -> None:
+        reviewer = (PROMPTS / "reviewer.md").read_text(encoding="utf-8")
+        assert "gh api --method POST repos/{{repo}}/pulls" in reviewer
+        for name in ("daily_run.md", "developer.md"):
+            text = (PROMPTS / name).read_text(encoding="utf-8")
+            assert "84381284+Vaahidra@users.noreply.github.com" in text
+
+    @pytest.mark.parametrize("name", ["daily_run.md", "developer.md", "reviewer.md"])
+    def test_claude_session_trailer_is_forbidden(self, name: str) -> None:
+        assert "Claude-Session" in (PROMPTS / name).read_text(encoding="utf-8")

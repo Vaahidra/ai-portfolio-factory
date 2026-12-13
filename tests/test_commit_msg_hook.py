@@ -24,6 +24,8 @@ def run_hook(tmp_path: Path, message: str) -> int:
     [
         "feat: add retry\n\nCo-Authored-By: Claude <noreply@anthropic.com>\n",
         "fix: typo\n\n  co-authored-by: someone <a@b.c>\n",
+        "chore: x\n\nClaude-Session: https://claude.ai/code/session_01abc\n",
+        "chore: x\n\n  claude-session: abc\n",
         "docs: readme\n\nGenerated with [Claude Code](https://claude.com/claude-code)\n",
     ],
 )

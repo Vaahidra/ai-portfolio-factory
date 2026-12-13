@@ -1,48 +1,48 @@
-"""Start the daily Claude Code cloud session at the drawn slot.
+"""Start the daily Claude Code cloud session at the drawn slot, without an idle runner.
 
-Two models fit the interface below:
+1. ``plan.yml`` runs once a day before the window. :func:`schedule_next` sets the wait timer of
+   the ``factory-slot`` GitHub environment to the minutes left before the slot (admin token),
+   then dispatches ``fire.yml`` (``GITHUB_TOKEN``).
+2. ``fire.yml``'s job targets that environment, so GitHub holds it until the timer expires;
+   a job waiting on an environment does not occupy a runner.
+3. When it starts, the job applies the guards, claims the run and calls
+   :class:`CloudTaskTrigger`, which fires the Claude Code routine (beta API) whose stored
+   prompt is ``prompts/daily_run.md``. The session runs on the Claude Max subscription.
 
-* **Poll (wired)**: ``.github/workflows/plan.yml`` ticks every 20 minutes during the day and runs
-  ``python -m orchestrator trigger``. When the slot is due, :class:`CloudTaskTrigger` fires the
-  Claude Code cloud scheduled task through its API endpoint. The endpoint URL and token come
-  from repository secrets; without them the tick is a dry run.
-* **Push (placeholder)**: :func:`schedule_next` would register a one-shot run at the slot time
-  with the backend itself, so no polling is needed.
-
-The HTTP contract of the scheduled-task endpoint is provisional until it is confirmed: only
-:meth:`CloudTaskTrigger.payload` and the headers in :meth:`CloudTaskTrigger.fire` should need
-to change.
+Tokens are read from the environment, sent only in HTTP headers or the child ``GH_TOKEN``, and
+never logged, printed or stored.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Any, Protocol
-from urllib.parse import urlparse
 
+from orchestrator.config import Settings
+from orchestrator.gh import MAX_WAIT_TIMER_MINUTES, GhClient, GhError, subprocess_runner
 from orchestrator.randomizer import Slot
 
-URL_ENV = "FACTORY_TRIGGER_URL"
+ROUTINE_FIRE_URL = "https://api.anthropic.com/v1/claude_code/routines/{routine_id}/fire"
+ANTHROPIC_BETA = "experimental-cc-routine-2026-04-01"
+ANTHROPIC_VERSION = "2023-06-01"
+
+ROUTINE_ENV = "FACTORY_ROUTINE_ID"
 TOKEN_ENV = "FACTORY_TRIGGER_TOKEN"  # noqa: S105 - environment variable name, not a secret
+ADMIN_TOKEN_ENV = "FACTORY_ADMIN_TOKEN"  # noqa: S105 - environment variable name, not a secret
+
+_ROUTINE_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+MAX_TEXT_LENGTH = 1000
 
 
 class TriggerError(RuntimeError):
-    """The backend refused or could not be reached. Never contains the token."""
-
-
-@dataclass(frozen=True)
-class TriggerRequest:
-    day: date
-    slot_time: str
-    reason: str
-    attempt: int
-    factory_repo: str
+    """The routine endpoint refused or could not be reached. Never contains the token."""
 
 
 @dataclass(frozen=True)
@@ -50,6 +50,8 @@ class TriggerReceipt:
     backend: str
     fired: bool
     status_code: int | None = None
+    session_id: str | None = None
+    session_url: str | None = None
     detail: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -57,104 +59,198 @@ class TriggerReceipt:
             "backend": self.backend,
             "fired": self.fired,
             "status_code": self.status_code,
+            "session_id": self.session_id,
+            "session_url": self.session_url,
             "detail": self.detail,
         }
 
 
-class TriggerBackend(Protocol):
+class RoutineTrigger(Protocol):
     @property
     def name(self) -> str: ...
 
-    def fire(self, request: TriggerRequest) -> TriggerReceipt: ...
+    def fire(self, text: str) -> TriggerReceipt: ...
 
 
 @dataclass(frozen=True)
 class DryRunTrigger:
-    """Reports what would happen; used when no endpoint is configured."""
+    """Reports what would be sent; used when the routine id or token is missing."""
 
     reason: str = "dry run"
     name: str = "dry_run"
 
-    def fire(self, request: TriggerRequest) -> TriggerReceipt:
-        return TriggerReceipt(
-            self.name,
-            fired=False,
-            detail=f"{self.reason}: would start the session for {request.day} "
-            f"{request.slot_time} ({request.reason})",
-        )
+    def fire(self, text: str) -> TriggerReceipt:
+        return TriggerReceipt(self.name, fired=False, detail=f"{self.reason}; text: {text}")
 
 
 @dataclass(frozen=True)
 class CloudTaskTrigger:
-    """Fire a Claude Code cloud scheduled task through its HTTPS API endpoint."""
+    """Fire a Claude Code routine: ``POST /v1/claude_code/routines/{id}/fire`` (beta)."""
 
-    url: str
+    routine_id: str
     token: str = field(repr=False)
     timeout: float = 30.0
     opener: Callable[..., Any] | None = field(default=None, repr=False, compare=False)
-    name: str = "cloud_task"
+    name: str = "claude_code_routine"
 
     def __post_init__(self) -> None:
-        parsed = urlparse(self.url)
-        if parsed.scheme != "https" or not parsed.hostname:
-            raise TriggerError(f"{URL_ENV} must be an https:// URL")
+        if not _ROUTINE_ID.fullmatch(self.routine_id):
+            raise TriggerError(f"{ROUTINE_ENV} has an unexpected format")
         if not self.token:
             raise TriggerError(f"{TOKEN_ENV} is empty")
 
-    def payload(self, request: TriggerRequest) -> dict[str, Any]:
-        """Provisional request body: identifies the run, carries no secret."""
+    @property
+    def url(self) -> str:
+        return ROUTINE_FIRE_URL.format(routine_id=self.routine_id)
+
+    def headers(self) -> dict[str, str]:
         return {
-            "source": "ai-portfolio-factory",
-            "repository": request.factory_repo,
-            "date": request.day.isoformat(),
-            "slot": request.slot_time,
-            "reason": request.reason,
-            "attempt": request.attempt,
-            "prompt_file": "prompts/daily_run.md",
+            "Authorization": f"Bearer {self.token}",
+            "anthropic-beta": ANTHROPIC_BETA,
+            "anthropic-version": ANTHROPIC_VERSION,
+            "Content-Type": "application/json",
         }
 
-    def fire(self, request: TriggerRequest) -> TriggerReceipt:
-        http_request = urllib.request.Request(  # noqa: S310 - https enforced in __post_init__
+    def fire(self, text: str) -> TriggerReceipt:
+        """Start a session of the routine; ``text`` is extra context for its stored prompt."""
+        request = urllib.request.Request(  # noqa: S310 - fixed https:// endpoint
             self.url,
-            data=json.dumps(self.payload(request)).encode("utf-8"),
+            data=json.dumps({"text": text[:MAX_TEXT_LENGTH]}).encode("utf-8"),
             method="POST",
-            headers={
-                "Authorization": f"Bearer {self.token}",
-                "Content-Type": "application/json",
-                "User-Agent": "ai-portfolio-factory",
-            },
+            headers=self.headers(),
         )
         opener = self.opener or urllib.request.urlopen
         try:
-            with opener(http_request, timeout=self.timeout) as response:
+            with opener(request, timeout=self.timeout) as response:
                 status = int(getattr(response, "status", 200))
+                raw = response.read()
         except urllib.error.HTTPError as exc:
-            raise TriggerError(f"trigger endpoint answered HTTP {exc.code}") from None
+            raise TriggerError(f"routine endpoint answered HTTP {exc.code}") from None
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             reason = getattr(exc, "reason", exc)
-            raise TriggerError(f"trigger endpoint unreachable: {reason}") from None
+            raise TriggerError(f"routine endpoint unreachable: {reason}") from None
         if not 200 <= status < 300:
-            raise TriggerError(f"trigger endpoint answered HTTP {status}")
-        return TriggerReceipt(self.name, fired=True, status_code=status, detail="session requested")
+            raise TriggerError(f"routine endpoint answered HTTP {status}")
+        try:
+            payload = json.loads(raw or b"{}")
+        except json.JSONDecodeError:
+            raise TriggerError("routine endpoint returned invalid JSON") from None
+        if not isinstance(payload, dict) or payload.get("type") != "routine_fire":
+            raise TriggerError("unexpected routine response (type is not routine_fire)")
+        session_id = payload.get("claude_code_session_id")
+        session_url = payload.get("claude_code_session_url")
+        return TriggerReceipt(
+            self.name,
+            fired=True,
+            status_code=status,
+            session_id=str(session_id) if session_id else None,
+            session_url=str(session_url) if session_url else None,
+            detail="session started",
+        )
 
 
-def backend_from_env(env: Mapping[str, str] | None = None) -> TriggerBackend:
-    """:class:`CloudTaskTrigger` when both secrets are present, else :class:`DryRunTrigger`."""
+def routine_from_env(env: Mapping[str, str] | None = None) -> RoutineTrigger:
+    """:class:`CloudTaskTrigger` when id and token are set, else :class:`DryRunTrigger`."""
     source = os.environ if env is None else env
-    url = source.get(URL_ENV, "").strip()
+    routine_id = source.get(ROUTINE_ENV, "").strip()
     token = source.get(TOKEN_ENV, "").strip()
-    if not url or not token:
-        return DryRunTrigger(reason=f"{URL_ENV} / {TOKEN_ENV} not configured")
-    return CloudTaskTrigger(url=url, token=token)
+    if not routine_id or not token:
+        return DryRunTrigger(reason=f"dry run: {ROUTINE_ENV} or {TOKEN_ENV} is not configured")
+    return CloudTaskTrigger(routine_id=routine_id, token=token)
 
 
-def schedule_next(slot: Slot) -> None:
-    """Register the next daily run at ``slot`` with the trigger backend (push model).
+def routine_text(run: Mapping[str, Any], slot_time: str, timezone: str) -> str:
+    """Short context sent with the fire request (the routine prompt is daily_run.md)."""
+    task = run.get("task") or {}
+    title = task.get("title", "?") if isinstance(task, Mapping) else "?"
+    return (
+        f"ai-portfolio-factory daily run {run.get('date')} (slot {slot_time} {timezone}). "
+        f'Target: {run.get("repo")}, task: "{title}", branch {run.get("branch")}. '
+        "The run is already claimed: run `uv run python -m orchestrator sync pull` then "
+        "`next` (expected status: resumed), read state/brief.md and follow "
+        "prompts/daily_run.md."
+    )[:MAX_TEXT_LENGTH]
 
-    backend TBD: cloud scheduled task or GitHub Actions.
 
-    The poll model is already wired (``plan.yml`` + ``trigger`` command), so this hook is only
-    needed if the backend can schedule one-shot runs itself. The natural call site is the end
-    of ``ExecutionManager.record``, right after tomorrow's slot is drawn.
+# ------------------------------------------------------------------ scheduling
+
+
+@dataclass(frozen=True)
+class GitHubScheduler:
+    """The two GitHub calls of the plan workflow, each with its own credentials."""
+
+    repo: str
+    environment: str
+    workflow: str
+    actions: GhClient
+    admin: GhClient | None = None
+
+    def set_wait_timer(self, minutes: int) -> None:
+        if self.admin is None:
+            raise GhError(f"{ADMIN_TOKEN_ENV} is not configured")
+        self.admin.set_environment_wait_timer(self.repo, self.environment, minutes)
+
+    def dispatch(self, day: date) -> None:
+        self.actions.dispatch_workflow(self.repo, self.workflow, {"date": day.isoformat()})
+
+
+def github_scheduler_from_env(
+    settings: Settings, env: Mapping[str, str] | None = None
+) -> GitHubScheduler:
+    """Admin client from ``FACTORY_ADMIN_TOKEN``; dispatch client from the ambient ``gh`` auth."""
+    source = os.environ if env is None else env
+    admin_token = source.get(ADMIN_TOKEN_ENV, "").strip()
+    return GitHubScheduler(
+        repo=settings.github.factory_repo,
+        environment=settings.trigger.environment,
+        workflow=settings.trigger.fire_workflow,
+        actions=GhClient(),
+        admin=GhClient(subprocess_runner(token=admin_token)) if admin_token else None,
+    )
+
+
+@dataclass(frozen=True)
+class ScheduleReceipt:
+    dispatched: bool
+    wait_timer_minutes: int | None
+    warning: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "dispatched": self.dispatched,
+            "wait_timer_minutes": self.wait_timer_minutes,
+            "warning": self.warning,
+        }
+
+
+def schedule_next(
+    slot: Slot,
+    *,
+    delay_minutes: int,
+    scheduler: GitHubScheduler,
+    fallback: str = "dispatch",
+) -> ScheduleReceipt:
+    """Arrange for ``fire.yml`` to start at ``slot``: wait timer first, then dispatch.
+
+    The backend, left open in the first version ("cloud scheduled task or GitHub Actions"), is
+    GitHub Actions: an environment wait timer, so no runner idles until the slot.
+
+    Without the admin token the timer cannot be set: ``dispatch`` fires right away (no random
+    time that day, and a timer left from a previous day still applies), ``skip`` does nothing.
     """
-    raise NotImplementedError("backend TBD: cloud scheduled task or GitHub Actions")
+    delay = min(max(delay_minutes, 0), MAX_WAIT_TIMER_MINUTES)
+    if scheduler.admin is None:
+        if fallback == "skip":
+            return ScheduleReceipt(
+                False, None, f"{ADMIN_TOKEN_ENV} missing: fire.yml not dispatched (policy: skip)"
+            )
+        scheduler.dispatch(slot.day)
+        return ScheduleReceipt(
+            True,
+            None,
+            f"{ADMIN_TOKEN_ENV} missing: fire.yml dispatched without a wait timer, the run "
+            "starts now instead of at the random slot",
+        )
+    scheduler.set_wait_timer(delay)
+    scheduler.dispatch(slot.day)
+    return ScheduleReceipt(True, delay)

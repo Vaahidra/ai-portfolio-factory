@@ -64,11 +64,6 @@ class FakeGh:
     def __call__(self, args: Sequence[str]) -> str:
         argv = list(args)
         self.calls.append(argv)
-        if argv[:2] == ["pr", "list"]:
-            repo = argv[argv.index("--repo") + 1]
-            if repo in self.failures:
-                raise self.failures[repo]
-            return json.dumps([{"headRefName": name} for name in self.prs.get(repo, [])])
         if argv[0] != "api":
             raise GhError(f"unsupported fake command: {argv}")
         endpoint = argv[1]
@@ -82,11 +77,33 @@ class FakeGh:
                 raise GhError("gh api: Not Found (HTTP 404)", status=404)
             content = base64.b64encode(self.files[(repo, path)].encode()).decode()
             return json.dumps({"type": "file", "encoding": "base64", "content": content})
+        if parts[3] == "pulls":
+            if repo in self.failures:
+                raise self.failures[repo]
+            return json.dumps([{"head": {"ref": name}} for name in self.prs.get(repo, [])])
         if parts[3] == "releases":
             if repo not in self.releases:
                 raise GhError("gh api: Not Found (HTTP 404)", status=404)
             return json.dumps(self.releases[repo])
         raise GhError(f"unsupported fake endpoint: {endpoint}")
+
+
+class RecordingRunner:
+    """A ``gh`` runner that records argv lists (optionally into a shared log) and can fail."""
+
+    def __init__(self, log: list[list[str]] | None = None, *, error: GhError | None = None) -> None:
+        self.calls: list[list[str]] = []
+        self.log = log
+        self.error = error
+
+    def __call__(self, args: Sequence[str]) -> str:
+        argv = list(args)
+        self.calls.append(argv)
+        if self.log is not None:
+            self.log.append(argv)
+        if self.error is not None:
+            raise self.error
+        return ""
 
 
 @pytest.fixture

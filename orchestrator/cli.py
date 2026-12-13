@@ -26,6 +26,12 @@ from orchestrator.gh import GhError
 from orchestrator.randomizer import SchedulerError
 from orchestrator.state_sync import SyncError, pull_state, push_state
 from orchestrator.storage import StateError
+from orchestrator.trigger import (
+    DryRunTrigger,
+    TriggerError,
+    github_scheduler_from_env,
+    routine_from_env,
+)
 
 EXPECTED_ERRORS = (
     ConfigError,
@@ -34,6 +40,7 @@ EXPECTED_ERRORS = (
     UsageError,
     SyncError,
     GhError,
+    TriggerError,
     TemplateError,
     OSError,
     ValueError,
@@ -80,10 +87,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("status", help="schedule, lock, budget and recent runs")
 
-    trigger = sub.add_parser("trigger", help="plan today's slot, fire the session when due")
-    trigger.add_argument("--dry-run", action="store_true", help="never fire")
-    trigger.add_argument(
-        "--sync", action="store_true", help="push the claim to the state branch before firing"
+    schedule = sub.add_parser(
+        "schedule", help="plan workflow: set the environment wait timer, dispatch fire.yml"
+    )
+    schedule.add_argument(
+        "--dry-run", action="store_true", help="compute the delay, call nothing on GitHub"
+    )
+
+    fire = sub.add_parser("fire", help="fire workflow: guards, then start the cloud session")
+    fire.add_argument(
+        "--date", type=date.fromisoformat, required=True, help="the date plan.yml dispatched"
+    )
+    fire.add_argument("--dry-run", action="store_true", help="never call the routine endpoint")
+    fire.add_argument(
+        "--sync",
+        action="store_true",
+        help="push the reservation to the state branch before calling the routine",
     )
 
     sync = sub.add_parser("sync", help="pull or push the factory state branch")
@@ -150,8 +169,19 @@ def _run(args: argparse.Namespace) -> int:
         outcome = manager.watch(now, args.max_age_hours)
     elif args.command == "status":
         outcome = manager.status(now)
-    elif args.command == "trigger":
-        outcome = manager.trigger(now, dry_run=args.dry_run, sync=args.sync)
+    elif args.command == "schedule":
+        github = None if args.dry_run else github_scheduler_from_env(manager.settings)
+        outcome = manager.schedule(now, github=github, dry_run=args.dry_run)
+    elif args.command == "fire":
+        routine = DryRunTrigger("dry run requested") if args.dry_run else routine_from_env()
+        branch = manager.settings.github.state_branch
+
+        def publish(message: str) -> object:
+            return push_state(paths.root, branch, message)
+
+        outcome = manager.fire(
+            now, args.date, routine=routine, publish=publish if args.sync else None
+        )
     else:  # pragma: no cover - argparse rejects unknown commands
         raise UsageError(f"unknown command {args.command!r}")
     _emit(outcome.to_dict())

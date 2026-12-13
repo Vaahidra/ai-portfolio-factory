@@ -15,10 +15,11 @@ test suite also runs `parse_roadmap` on this file. `(P1)` is the highest priorit
 
 ## Phase 2: Trigger
 
-- [ ] Confirm the scheduled-task API contract and finalize `CloudTaskTrigger.payload` (P1)
-- [ ] Store the trigger URL and token as repository secrets and enable `plan.yml` (P1)
-- [ ] Open an issue when a day ends `failed` or with `trigger_exhausted` (P2)
-- [ ] Implement `schedule_next(slot)` if the backend supports one-shot runs (P3)
+- [x] Random slot scheduled by an environment wait timer: no polling, no idle runner (P1)
+- [ ] Confirm the routine fire endpoint contract (beta) and the request body `CloudTaskTrigger` sends (P1)
+- [ ] Complete the one-time setup: `FACTORY_ADMIN_TOKEN`, `FACTORY_TRIGGER_TOKEN`, `FACTORY_ROUTINE_ID` (P1)
+- [ ] Check one full day end to end: wait timer, fire, session, pull request, record (P1)
+- [ ] Open an issue when a day ends `failed` or is refused by a guard (P2)
 
 ## Phase 3: Quality and insight
 

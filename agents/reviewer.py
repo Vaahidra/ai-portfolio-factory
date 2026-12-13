@@ -33,6 +33,8 @@ PR_SECTIONS: tuple[str, ...] = (
 #: Any AI attribution is forbidden in commits and pull requests.
 FORBIDDEN_ATTRIBUTION = re.compile(
     r"co-authored-by"
+    r"|claude-session:"
+    r"|claude\.ai/code/session"
     r"|generated (?:with|by) (?:\[?claude|an? ai|ai\b)"
     r"|noreply@anthropic\.com"
     r"|claude\.(?:ai|com)/code"

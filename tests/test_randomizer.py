@@ -15,6 +15,7 @@ from orchestrator.randomizer import (
     Slot,
     draw_minute,
     minute_of_day,
+    minutes_until,
 )
 from orchestrator.storage import read_json_object
 from tests.conftest import PARIS, paris
@@ -116,7 +117,6 @@ class TestPlan:
         assert START <= minute_of_day(decision.slot.start) < END
         assert decision.reason == "scheduled"
         assert not decision.due
-        assert not decision.run_now
 
     def test_late_first_call_uses_the_remaining_window(self, tmp_path: Path) -> None:
         for seed in range(30):
@@ -132,22 +132,23 @@ class TestPlan:
         assert not sched.plan(at_slot - timedelta(minutes=1)).due
         decision = sched.plan(at_slot)
         assert decision.due
-        assert decision.run_now
         assert decision.reason == "due"
+        assert decision.delay_minutes == 0
 
     def test_catch_up_when_called_after_the_window(self, tmp_path: Path) -> None:
         decision = scheduler(tmp_path).plan(paris("2026-12-11 19:42"))
         assert decision.created
         assert decision.slot.catch_up
         assert decision.slot.start == time(19, 42)
-        assert decision.run_now
+        assert decision.due
+        assert decision.delay_minutes == 0
         assert decision.reason == "catch_up"
 
     def test_missed_slot_is_caught_up_after_the_window(self, tmp_path: Path) -> None:
         sched = scheduler(tmp_path)
         sched.plan(paris("2026-12-11 07:00"))
         decision = sched.plan(paris("2026-12-11 20:00"))
-        assert decision.run_now
+        assert decision.due
         assert decision.reason == "catch_up"
 
     def test_gap_with_previous_day(self, tmp_path: Path) -> None:
@@ -164,7 +165,6 @@ class TestPlan:
         decision = scheduler(tmp_path).plan(paris("2026-12-11 23:00"), date(2026, 12, 12))
         assert decision.reason == "future"
         assert not decision.due
-        assert not decision.run_now
 
     def test_past_dates_cannot_be_planned(self, tmp_path: Path) -> None:
         with pytest.raises(SchedulerError, match="past"):
@@ -183,7 +183,7 @@ class TestPlan:
         sched.update(slot.day, after, status="done")
         decision = sched.plan(paris("2026-12-11 21:00"))
         assert decision.reason == "already_done"
-        assert not decision.run_now
+        assert not decision.due
 
     def test_unknown_status_is_rejected(self, tmp_path: Path) -> None:
         sched = scheduler(tmp_path)
@@ -196,42 +196,64 @@ class TestPlan:
         assert decision.slot.at(PARIS).utcoffset() == timedelta(hours=2)
 
 
-class TestTriggerBookkeeping:
-    def test_fired_slot_is_not_fired_again_before_the_retrigger_delay(self, tmp_path: Path) -> None:
-        sched = scheduler(tmp_path, retrigger_after=timedelta(minutes=60))
-        slot = sched.plan(paris("2026-12-11 07:00")).slot
-        at_slot = slot.at(PARIS)
-        sched.mark_triggered(slot.day, at_slot)
-        waiting = sched.plan(at_slot + timedelta(minutes=20))
-        assert waiting.due
-        assert not waiting.run_now
-        assert waiting.reason == "triggered"
-        retry = sched.plan(at_slot + timedelta(minutes=61))
-        assert retry.run_now
-        assert retry.reason == "retrigger"
-
-    def test_attempts_are_capped(self, tmp_path: Path) -> None:
-        sched = scheduler(tmp_path, retrigger_after=timedelta(minutes=60), max_trigger_attempts=2)
-        slot = sched.plan(paris("2026-12-11 07:00")).slot
-        at_slot = slot.at(PARIS)
-        sched.mark_triggered(slot.day, at_slot)
-        sched.mark_triggered(slot.day, at_slot + timedelta(minutes=61))
-        decision = sched.plan(at_slot + timedelta(minutes=200))
-        assert decision.reason == "trigger_exhausted"
-        assert not decision.run_now
-
-    def test_failed_fire_can_be_retried_at_the_next_tick(self, tmp_path: Path) -> None:
+class TestDelay:
+    def test_delay_counts_whole_minutes_rounded_up(self, tmp_path: Path) -> None:
         sched = scheduler(tmp_path)
         slot = sched.plan(paris("2026-12-11 07:00")).slot
         at_slot = slot.at(PARIS)
-        sched.mark_triggered(slot.day, at_slot)
-        failed = sched.mark_trigger_failed(slot.day, at_slot, "HTTP 503")
-        assert failed.triggered_at is None
-        assert failed.trigger_attempts == 1
-        assert sched.plan(at_slot + timedelta(minutes=20)).run_now
+        assert sched.plan(at_slot - timedelta(minutes=90)).delay_minutes == 90
+        assert sched.plan(at_slot - timedelta(seconds=61)).delay_minutes == 2
+        assert sched.plan(at_slot + timedelta(minutes=3)).delay_minutes == 0
+
+    def test_minutes_until_never_negative(self) -> None:
+        now = paris("2026-12-11 12:00")
+        assert minutes_until(now + timedelta(seconds=1), now) == 1
+        assert minutes_until(now - timedelta(hours=2), now) == 0
+
+    def test_delay_crosses_a_dst_change_in_real_minutes(self, tmp_path: Path) -> None:
+        sched = scheduler(tmp_path)
+        slot = sched.plan(paris("2026-03-29 06:00")).slot  # 02:00 -> 03:00 happened at night
+        expected = (slot.at(PARIS) - paris("2026-03-29 06:00")).total_seconds() / 60
+        assert sched.plan(paris("2026-03-29 06:00")).delay_minutes == round(expected)
+
+
+class TestStaleRuns:
+    def test_past_running_slots_are_closed_as_failed(self, tmp_path: Path) -> None:
+        sched = scheduler(tmp_path)
+        sched.plan(paris("2026-12-10 07:00"))
+        sched.update(date(2026, 12, 10), paris("2026-12-10 15:00"), status="running", run_id="r")
+        today = sched.plan(paris("2026-12-11 07:00")).slot
+        assert sched.close_stale_runs(paris("2026-12-11 07:05")) == ["2026-12-10"]
+        closed = sched.get(date(2026, 12, 10))
+        assert closed is not None
+        assert closed.status == "failed"
+        assert "never recorded" in (closed.note or "")
+        assert sched.get(today.day) == today
+        assert sched.close_stale_runs(paris("2026-12-11 07:06")) == []
+
+    def test_todays_running_slot_is_left_alone(self, tmp_path: Path) -> None:
+        sched = scheduler(tmp_path)
+        slot = sched.plan(paris("2026-12-11 07:00")).slot
+        sched.update(slot.day, slot.at(PARIS), status="running", run_id="r")
+        assert sched.close_stale_runs(slot.at(PARIS) + timedelta(hours=1)) == []
 
 
 class TestSlotSerialization:
     def test_round_trip(self) -> None:
         slot = Slot(day=date(2026, 12, 11), start=time(9, 5), status="running", run_id="r")
+        assert Slot.from_dict("2026-12-11", slot.to_dict()) == slot
+
+    def test_round_trip_with_fire_fields(self) -> None:
+        slot = Slot(
+            day=date(2026, 12, 11),
+            start=time(14, 37),
+            status="running",
+            dispatched_at="2026-12-11T05:05:00Z",
+            wait_timer_minutes=452,
+            fired_at="2026-12-11T13:37:00Z",
+            session_id="session_01",
+            session_url="https://claude.ai/code/session_01",
+            claimed_at="2026-12-11T13:38:00Z",
+            run_id="20261211-1437",
+        )
         assert Slot.from_dict("2026-12-11", slot.to_dict()) == slot

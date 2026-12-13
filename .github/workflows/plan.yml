@@ -1,34 +1,37 @@
 name: plan
 
-# Poll-model trigger (no LLM runs here). Every 20 minutes during the day this workflow draws
-# today's random slot once, persists it on the `state` branch and, when the slot is due, fires
-# the Claude Code cloud scheduled task through its API endpoint. Without the two secrets below
-# every tick is a dry run.
+# Daily planner (no LLM runs here). Once a day, before the 08:00-18:00 Europe/Paris window,
+# this workflow draws today's random slot, sets the wait timer of the `factory-slot`
+# environment to the minutes left before that slot, and dispatches fire.yml. The fire job then
+# waits on the environment until the slot, which does not occupy a runner. No polling.
 #
-# Secrets:   FACTORY_TRIGGER_URL, FACTORY_TRIGGER_TOKEN (scheduled-task endpoint + bearer token)
-# Variables: FACTORY_ENABLED=false stops the factory without a commit (kill switch)
+# Secret:    FACTORY_ADMIN_TOKEN = fine-grained PAT, this repository only, "Administration:
+#            write" (needed to set the wait timer). Without it, settings.yaml `trigger.fallback`
+#            decides: dispatch now (no random time that day) or skip the day.
+# Variable:  FACTORY_ENABLED=false stops the factory without a commit (kill switch).
 
 on:
   schedule:
-    # 06:00-17:40 UTC covers the 08:00-18:00 Europe/Paris window both in winter (UTC+1) and
-    # in summer (UTC+2), plus catch-up ticks after the window closes.
-    - cron: "*/20 6-17 * * *"
+    # 05:05 UTC = 06:05 Paris in winter, 07:05 in summer: always before the window opens.
+    # A late start still works: the slot is drawn in the rest of the window, or caught up.
+    - cron: "5 5 * * *"
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Plan only, never fire the cloud session"
+        description: "Compute the delay only: no wait timer, no dispatch"
         type: boolean
         default: false
 
 permissions:
   contents: write # `sync push` writes to the `state` branch only and refuses main
+  actions: write # `gh workflow run fire.yml`
 
 concurrency:
   group: factory-plan
   cancel-in-progress: false
 
 jobs:
-  tick:
+  plan:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -49,23 +52,32 @@ jobs:
         run: uv sync --frozen --no-dev
 
       - name: Pull factory state
+        id: pull
         run: uv run --no-sync python -m orchestrator sync pull
 
       - name: Refresh the tech watch (at most every 12 hours)
         continue-on-error: true
         run: uv run --no-sync python -m orchestrator watch --max-age-hours 12
 
-      - name: Plan today's slot, fire the session when due
+      - name: Set the wait timer and dispatch fire.yml
         env:
-          FACTORY_TRIGGER_URL: ${{ secrets.FACTORY_TRIGGER_URL }}
-          FACTORY_TRIGGER_TOKEN: ${{ secrets.FACTORY_TRIGGER_TOKEN }}
+          FACTORY_ADMIN_TOKEN: ${{ secrets.FACTORY_ADMIN_TOKEN }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          args=(--sync)
+          args=()
           if [ "${DRY_RUN:-false}" = "true" ]; then args+=(--dry-run); fi
-          uv run --no-sync python -m orchestrator trigger "${args[@]}"
+          if [ -z "${FACTORY_ADMIN_TOKEN}" ] && [ "${DRY_RUN:-false}" != "true" ]; then
+            echo "::warning title=No wait timer::FACTORY_ADMIN_TOKEN is not set, the run cannot wait for the random slot (see README, Setup)."
+          fi
+          code=0
+          uv run --no-sync python -m orchestrator schedule "${args[@]}" || code=$?
+          if [ "${code}" -eq 3 ]; then
+            echo "Nothing to dispatch today (see the JSON above)."
+            exit 0
+          fi
+          exit "${code}"
 
       - name: Push factory state
-        if: always()
+        if: ${{ !cancelled() && steps.pull.outcome == 'success' }}
         run: |
-          uv run --no-sync python -m orchestrator sync push --message "chore(state): plan tick"
+          uv run --no-sync python -m orchestrator sync push --message "chore(state): plan"

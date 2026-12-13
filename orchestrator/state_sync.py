@@ -34,6 +34,7 @@ SYNCED_FILES: tuple[str, ...] = (
     "state/watch.json",
     "state/watch.md",
     "state/brief.md",
+    "state/reserved_run.json",
     "logs/usage.jsonl",
 )
 
@@ -81,7 +82,12 @@ class SyncResult:
 
 
 def merge_slot(local: Mapping[str, Any], remote: Mapping[str, Any]) -> dict[str, Any]:
-    """Most advanced status wins; two planned entries keep the first published draw.
+    """Merge two versions of one day's slot.
+
+    * The most advanced status wins outright (planned < running < done/failed/skipped).
+    * Two planned entries from different draws keep the first published draw.
+    * Otherwise the most recently updated entry wins (local on ties) and fields it lacks are
+      filled from the other one, so the plan, fire and claim steps never erase each other.
 
     Idempotent: merging identical entries returns them unchanged (no spurious commits).
     """
@@ -91,20 +97,19 @@ def merge_slot(local: Mapping[str, Any], remote: Mapping[str, Any]) -> dict[str,
     rank_remote = STATUS_RANK.get(str(remote.get("status")), 0)
     if rank_local != rank_remote:
         return dict(local if rank_local > rank_remote else remote)
-    if rank_local == 0:
-        first = min((local, remote), key=lambda slot: str(slot.get("drawn_at") or "~"))
-        merged = dict(first)
-        if "trigger_attempts" in local or "trigger_attempts" in remote:
-            merged["trigger_attempts"] = max(
-                int(local.get("trigger_attempts", 0) or 0),
-                int(remote.get("trigger_attempts", 0) or 0),
-            )
-        fired = [str(s["triggered_at"]) for s in (local, remote) if s.get("triggered_at")]
-        if fired:
-            merged["triggered_at"] = max(fired)
-        return merged
-    newest = max((local, remote), key=lambda slot: str(slot.get("updated_at") or ""))
-    return dict(newest)
+    if rank_local == 0 and local.get("drawn_at") != remote.get("drawn_at"):
+        local_draw = str(local.get("drawn_at") or "~")
+        remote_draw = str(remote.get("drawn_at") or "~")
+        return dict(local if local_draw <= remote_draw else remote)
+    if str(remote.get("updated_at") or "") > str(local.get("updated_at") or ""):
+        newest, other = remote, local
+    else:
+        newest, other = local, remote
+    merged = dict(newest)
+    for key, value in other.items():
+        if merged.get(key) is None and value is not None:
+            merged[key] = value
+    return merged
 
 
 def merge_schedule(local: Mapping[str, Any], remote: Mapping[str, Any]) -> dict[str, Any]:

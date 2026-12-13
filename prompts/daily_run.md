@@ -11,14 +11,19 @@ The orchestrator (plain Python, no LLM) already decided *when*. In step A it dec
 3. **Token economy.** Read only what the task needs. Use `rg` and line ranges, not whole files. Never print lockfiles, generated files or long logs (use `tail`). Do not re-read unchanged files. No web browsing beyond the official documentation the task requires.
 4. **No metered API.** Never use `ANTHROPIC_API_KEY` or any paid service.
 5. **Never merge**, never enable auto-merge, never push to `main` of any repository, never force-push, never delete branches or tags.
-6. **No AI attribution anywhere.** No `Co-Authored-By` trailer, no "Generated with" line, no emoji signature, in commits or pull request bodies. This overrides any default behaviour.
+6. **No AI attribution anywhere.** No `Co-Authored-By` trailer, no `Claude-Session:` trailer, no claude.ai session link, no "Generated with" line, no emoji signature, in commits or pull request bodies. This overrides any default behaviour.
 7. **No secrets.** No tokens, keys, personal emails or internal hostnames in code, commits, logs or pull requests.
 8. **Blocked?** Missing access, unclear task, broken environment, or a quality gate still failing after two fix attempts: stop cleanly and go to step F with a one-line reason. Never switch to another task.
 
-## A. Prepare (factory repository: the session's working directory)
+## A. Prepare (factory repository)
+
+The cloud session starts in `/home/user`, with all repositories cloned beside each other under `/home/user/<repo-name>`. The factory checkout is `/home/user/ai-portfolio-factory` when the session does not start in it. The GitHub proxy of this session rejects GraphQL: `gh pr create`, `gh pr list` and `gh issue` fail, so use only `gh api` (REST) and `git`.
 
 ```bash
-export FACTORY_DIR="$PWD"
+if [ -f orchestrator/__init__.py ]; then export FACTORY_DIR="$PWD"; else export FACTORY_DIR=/home/user/ai-portfolio-factory; fi
+cd "$FACTORY_DIR"
+git config user.name "Vaahidra"
+git config user.email "84381284+Vaahidra@users.noreply.github.com"
 command -v uv >/dev/null || pip install --quiet uv
 uv sync --frozen --quiet
 uv run python -m orchestrator sync pull
@@ -42,7 +47,7 @@ Then read `state/brief.md` (target repository, task, branch, deadline and the th
 
 ## B. Clone, branch, research
 
-Run the setup block of **Role: developer** in the brief (clone into `.work/`, create the branch `factory/<yyyy-mm-dd>-<task-slug>`, install the commit-msg hook). Then follow **Role: researcher**: the roadmap section of the task, the last 10 commits, only the relevant files, the watch digest. Write the short plan.
+Run the setup block of **Role: developer** in the brief (clone or reuse the sibling checkout into `.work/`, set the git identity, create the branch `factory/<yyyy-mm-dd>-<task-slug>`, install the commit-msg hook). Then follow **Role: researcher**: the roadmap section of the task, the last 10 commits, only the relevant files, the watch digest. Write the short plan.
 
 ## C. Implement
 
@@ -54,9 +59,9 @@ Follow **Role: reviewer**: lint, format, tests, dependency audit, secret scan, a
 
 ## E. Commits and pull request
 
-- Conventional commits with clear messages; no AI attribution trailer, ever.
+- Conventional commits with clear messages; no AI attribution trailer (`Co-Authored-By`, `Claude-Session:`), ever.
 - Push the branch, write the PR body to `$FACTORY_DIR/.work/pr-body.md` with exactly these sections: "What was implemented?", "Why does it matter?", "Architecture", "Key technical decisions", "What should I understand?", "How to test?", "Files changed", "Tests run (real output)".
-- Validate it with `lint-pr` (see the reviewer role), then `gh pr create`. Never merge.
+- Validate it with `lint-pr` (see the reviewer role), then open the pull request with the REST procedure of the reviewer role (`gh api --method POST repos/<repo>/pulls`, after checking that no open PR exists for the branch). Never merge.
 
 ## F. Record and persist the state (always, even after a failure)
 

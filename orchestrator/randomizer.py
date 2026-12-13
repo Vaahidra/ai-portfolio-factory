@@ -4,20 +4,20 @@ One start time per day is drawn uniformly (minute precision) inside the configur
 :class:`secrets.SystemRandom`, so the schedule cannot be predicted from previous draws. Rules:
 
 * **Idempotent per date**: once drawn, a slot is stored in ``state/schedule.json`` and never
-  redrawn, whoever asks (GitHub Actions tick, cloud session, human).
+  redrawn, whoever asks (plan workflow, fire workflow, cloud session, human).
 * **Gap rule**: today's time of day must be at least ``min_gap_minutes`` away from yesterday's,
   otherwise the minute is redrawn. If the remaining window cannot satisfy the rule, it is relaxed
   rather than skipping the day (reported as ``gap_relaxed``).
 * **Late start**: when today's slot is drawn during the window, only the remaining part of the
   window is used. When it is drawn after the window closed, the slot is "now" and flagged as a
   catch-up run.
-* **Trigger bookkeeping**: ``run_now`` tells the poll-based trigger to fire. A fired slot is not
-  fired again until ``retrigger_after`` elapsed without the session claiming the run, and never
-  more than ``max_trigger_attempts`` times.
+* **Delay**: every decision carries ``delay_minutes``, the whole minutes left before the slot
+  (0 once it is due). The plan workflow turns it into a GitHub environment wait timer.
 """
 
 from __future__ import annotations
 
+import math
 import random
 import secrets
 from collections.abc import Mapping
@@ -28,7 +28,7 @@ from typing import Any, Literal, cast
 from zoneinfo import ZoneInfo
 
 from orchestrator.config import Window
-from orchestrator.storage import StateError, parse_iso, read_json_object, utc_iso, write_json
+from orchestrator.storage import StateError, read_json_object, utc_iso, write_json
 
 SlotStatus = Literal["planned", "running", "done", "skipped", "failed"]
 SLOT_STATUSES: tuple[SlotStatus, ...] = ("planned", "running", "done", "skipped", "failed")
@@ -82,6 +82,11 @@ def draw_minute(
     return rng.randrange(start, end), True
 
 
+def minutes_until(target: datetime, now: datetime) -> int:
+    """Whole minutes from ``now`` to ``target``, rounded up, never negative."""
+    return max(0, math.ceil((target - now).total_seconds() / 60))
+
+
 @dataclass(frozen=True)
 class Slot:
     """The run planned for one calendar day (local time of the configured time zone)."""
@@ -92,9 +97,13 @@ class Slot:
     catch_up: bool = False
     drawn_at: str | None = None
     updated_at: str | None = None
-    triggered_at: str | None = None
-    trigger_attempts: int = 0
-    trigger_error: str | None = None
+    dispatched_at: str | None = None
+    wait_timer_minutes: int | None = None
+    fired_at: str | None = None
+    session_id: str | None = None
+    session_url: str | None = None
+    claimed_at: str | None = None
+    error: str | None = None
     run_id: str | None = None
     project: str | None = None
     task: str | None = None
@@ -109,13 +118,17 @@ class Slot:
             "time": self.start.strftime("%H:%M"),
             "status": self.status,
             "catch_up": self.catch_up,
-            "trigger_attempts": self.trigger_attempts,
         }
         optional = {
             "drawn_at": self.drawn_at,
             "updated_at": self.updated_at,
-            "triggered_at": self.triggered_at,
-            "trigger_error": self.trigger_error,
+            "dispatched_at": self.dispatched_at,
+            "wait_timer_minutes": self.wait_timer_minutes,
+            "fired_at": self.fired_at,
+            "session_id": self.session_id,
+            "session_url": self.session_url,
+            "claimed_at": self.claimed_at,
+            "error": self.error,
             "run_id": self.run_id,
             "project": self.project,
             "task": self.task,
@@ -140,6 +153,7 @@ class Slot:
             value = data.get(key)
             return None if value is None else str(value)
 
+        wait = data.get("wait_timer_minutes")
         return cls(
             day=day,
             start=start,
@@ -147,9 +161,13 @@ class Slot:
             catch_up=bool(data.get("catch_up", False)),
             drawn_at=text("drawn_at"),
             updated_at=text("updated_at"),
-            triggered_at=text("triggered_at"),
-            trigger_attempts=int(data.get("trigger_attempts", 0)),
-            trigger_error=text("trigger_error"),
+            dispatched_at=text("dispatched_at"),
+            wait_timer_minutes=None if wait is None else int(wait),
+            fired_at=text("fired_at"),
+            session_id=text("session_id"),
+            session_url=text("session_url"),
+            claimed_at=text("claimed_at"),
+            error=text("error"),
             run_id=text("run_id"),
             project=text("project"),
             task=text("task"),
@@ -161,15 +179,15 @@ class Slot:
 class PlanDecision:
     """Answer of :meth:`DailyScheduler.plan`.
 
-    ``due``: the slot time has passed and the run has not started (a session may run now).
-    ``run_now``: the trigger should fire now (``due`` and not already fired recently).
+    ``due``: the slot time has passed (catch-up included) and the run has not started.
+    ``delay_minutes``: whole minutes until the slot, 0 once it has passed.
     """
 
     slot: Slot
     created: bool
     due: bool
-    run_now: bool
     reason: str
+    delay_minutes: int
     gap_relaxed: bool = False
 
     def to_dict(self, tz: ZoneInfo) -> dict[str, Any]:
@@ -180,12 +198,11 @@ class PlanDecision:
             "slot_status": self.slot.status,
             "created": self.created,
             "due": self.due,
-            "run_now": self.run_now,
             "reason": self.reason,
+            "delay_minutes": self.delay_minutes,
             "catch_up": self.slot.catch_up,
             "gap_relaxed": self.gap_relaxed,
-            "trigger_attempts": self.slot.trigger_attempts,
-            "triggered_at": self.slot.triggered_at,
+            "dispatched_at": self.slot.dispatched_at,
         }
 
 
@@ -199,16 +216,12 @@ class DailyScheduler:
         tz: ZoneInfo,
         window: Window,
         min_gap_minutes: int,
-        retrigger_after: timedelta = timedelta(minutes=60),
-        max_trigger_attempts: int = 2,
         rng: random.Random | None = None,
     ) -> None:
         self.path = path
         self.tz = tz
         self.window = window
         self.min_gap_minutes = min_gap_minutes
-        self.retrigger_after = retrigger_after
-        self.max_trigger_attempts = max_trigger_attempts
         # SystemRandom draws from the OS CSPRNG: the slot cannot be guessed from past slots.
         self.rng: random.Random = rng if rng is not None else secrets.SystemRandom()
 
@@ -289,28 +302,21 @@ class DailyScheduler:
     def _decide(
         self, slot: Slot, local_now: datetime, *, created: bool, gap_relaxed: bool
     ) -> PlanDecision:
-        def decision(due: bool, run_now: bool, reason: str) -> PlanDecision:
-            return PlanDecision(slot, created, due, run_now, reason, gap_relaxed)
+        delay = minutes_until(slot.at(self.tz), local_now)
+
+        def decision(due: bool, reason: str) -> PlanDecision:
+            return PlanDecision(slot, created, due, reason, delay, gap_relaxed)
 
         if slot.day > local_now.date():
-            return decision(False, False, "future")
+            return decision(False, "future")
         if slot.status == "running":
-            return decision(False, False, "already_running")
+            return decision(False, "already_running")
         if slot.status != "planned":
-            return decision(False, False, f"already_{slot.status}")
+            return decision(False, f"already_{slot.status}")
         if local_now < slot.at(self.tz):
-            return decision(False, False, "scheduled")
-
+            return decision(False, "scheduled")
         window_end = datetime.combine(slot.day, self.window.end, tzinfo=self.tz)
-        reason = "catch_up" if slot.catch_up or local_now >= window_end else "due"
-        if slot.triggered_at is not None:
-            fired_at = parse_iso(slot.triggered_at)
-            if local_now - fired_at < self.retrigger_after:
-                return decision(True, False, "triggered")
-            reason = "retrigger"
-        if slot.trigger_attempts >= self.max_trigger_attempts:
-            return decision(True, False, "trigger_exhausted")
-        return decision(True, True, reason)
+        return decision(True, "catch_up" if slot.catch_up or local_now >= window_end else "due")
 
     # -------------------------------------------------------------------- updates
 
@@ -335,18 +341,23 @@ class DailyScheduler:
         self.save(slots)
         return updated
 
-    def mark_triggered(self, day: date, now: datetime) -> Slot:
-        slot = self.get(day)
-        if slot is None:
-            raise SchedulerError(f"no slot planned for {day.isoformat()}")
-        return self.update(
-            day,
-            now,
-            triggered_at=utc_iso(now),
-            trigger_attempts=slot.trigger_attempts + 1,
-            trigger_error=None,
-        )
+    def close_stale_runs(self, now: datetime) -> list[str]:
+        """Mark past slots still ``running`` (fired or claimed, never recorded) as failed.
 
-    def mark_trigger_failed(self, day: date, now: datetime, error: str) -> Slot:
-        """Forget the failed fire so the next tick may retry (attempts stay counted)."""
-        return self.update(day, now, triggered_at=None, trigger_error=error[:200])
+        Moving forward to a terminal status is merge-safe; returns the closed dates.
+        """
+        local_now = self._local(now)
+        slots = self.load()
+        closed: list[str] = []
+        for key, slot in slots.items():
+            if slot.day < local_now.date() and slot.status == "running":
+                slots[key] = replace(
+                    slot,
+                    status="failed",
+                    updated_at=utc_iso(local_now),
+                    note="closed automatically: the run was never recorded",
+                )
+                closed.append(key)
+        if closed:
+            self.save(slots)
+        return sorted(closed)

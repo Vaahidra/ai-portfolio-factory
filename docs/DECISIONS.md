@@ -38,7 +38,7 @@ API for the tech watch. Every decision is explainable (the score breakdown is pr
 brief) and covered by unit tests.
 
 **Consequences.**
-- Orchestration costs nothing and runs anywhere, including a GitHub Actions tick.
+- Orchestration costs nothing and runs anywhere, including a GitHub Actions run.
 - A crash, a rerun or a replay with `--now` gives the same answer for the same inputs (the
   slot is persisted; the tie-break is seeded by the date).
 - Judgement calls (is this release relevant? how to implement the task?) are explicitly left to
@@ -84,32 +84,45 @@ a missed day becomes a catch-up run.
   draw among allowed minutes after a bounded redraw loop).
 - Persisting the slot is required: the planner runs on ephemeral runners (ADR-006).
 
-## ADR-005: Poll-based trigger from GitHub Actions
+## ADR-005: Daily slot as a GitHub environment wait timer
 
-**Status:** accepted (endpoint contract provisional)
+**Status:** accepted (the routine fire endpoint is beta and may change)
 
-**Context.** Cloud schedulers usually offer fixed cron times, not "a random time each day".
-The slot must be drawn and fired by something that runs during the day without an LLM.
+**Context.** Cloud schedulers usually offer fixed cron times, not "a random time each day". The
+first design polled: a workflow ran every 20 minutes and fired the session when the slot was due.
+That costs about 36 workflow runs a day, most of them doing nothing. Holding a job open until the
+slot on a runner was rejected too: it occupies a runner for hours.
 
-**Decision.** `plan.yml` ticks every 20 minutes from 06:00 to 17:40 UTC (which covers the Paris
-window in winter and summer). Each tick pulls the state, plans, and calls the Claude Code cloud
-scheduled-task endpoint once when the slot is due. The claim is pushed to the `state` branch
-before the call, a fired slot waits 60 minutes for the session to claim it before one retry, and
-missing secrets turn every tick into a dry run. `schedule_next(slot)` remains as the interface
-for a future push-style backend.
+**Decision.** `plan.yml` runs once a day at 05:05 UTC, before the 08:00-18:00 Paris window. It draws
+the slot, sets the wait timer of the `factory-slot` environment to the minutes left before it
+(`FACTORY_ADMIN_TOKEN`), then dispatches `fire.yml`. That workflow's job targets the same
+environment, so GitHub holds it until the timer expires without using a runner. The job applies
+the guards, reserves the run, and calls the routine's fire endpoint with `FACTORY_TRIGGER_TOKEN`.
+The request is built in `orchestrator/trigger.py`, which is the only place to change if the
+endpoint moves.
+
+**Fallback.** Without `FACTORY_ADMIN_TOKEN` no timer can be set. `trigger.fallback` in
+`configs/settings.yaml` then chooses `dispatch` (the run starts at once, with no random time that
+day) or `skip` (no run that day). Without the trigger token or the routine id, `fire.yml` is a dry
+run that sends nothing.
 
 **Consequences.**
-- Precision is bounded by the polling interval plus GitHub's cron delays (minutes, acceptable
-  for this use).
-- About 36 short ticks per day; most of them change nothing and push nothing.
+- Minute precision, with no polling and no idle runner. Actions runs twice a day at most.
+- Two secrets are needed. The admin token is a fine-grained token limited to this repository, with
+  `Administration: write`; it can change repository settings, so it stays out of the code and is
+  never logged.
+- The routine endpoint is in beta (`experimental-cc-routine-2026-04-01`). A change breaks the fire
+  call, which then fails visibly in the job log. NOTE: to complete: the manual or alternative
+  backend to use while the endpoint is broken.
+- Runs consume the Claude subscription usage limits, not API billing.
 
 ## ADR-006: Factory state lives on a dedicated `state` branch
 
 **Status:** accepted
 
-**Context.** Both writers (GitHub Actions ticks and the cloud session) start from a fresh
+**Context.** Both writers (the GitHub Actions workflows and the cloud session) start from a fresh
 checkout, so the schedule, history and ledger must be stored remotely. Committing them to `main`
-would mix machine-written data with code, trigger CI on every tick and require write access to
+would mix machine-written data with code, trigger CI on every run and require write access to
 the branch humans review.
 
 **Decision.** `state/` and `logs/` are ignored on `main` and published to the `state` branch by

@@ -19,9 +19,11 @@ import yaml
 
 Mode = Literal["claude_code_session", "anthropic_api"]
 ResearchProvider = Literal["session", "ollama", "anthropic_api"]
+FallbackPolicy = Literal["dispatch", "skip"]
 
 MODES: tuple[Mode, ...] = ("claude_code_session", "anthropic_api")
 RESEARCH_PROVIDERS: tuple[ResearchProvider, ...] = ("session", "ollama", "anthropic_api")
+FALLBACK_POLICIES: tuple[FallbackPolicy, ...] = ("dispatch", "skip")
 
 #: Branches the factory must never write state to.
 PROTECTED_BRANCHES = frozenset({"main", "master", "trunk", "develop", "production"})
@@ -30,6 +32,8 @@ REPO_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}
 PROJECT_NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 BRANCH_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
 REPO_PATH_PATTERN = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$")
+ENVIRONMENT_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+WORKFLOW_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.ya?ml$")
 
 _DISABLED_VALUES = frozenset({"0", "false", "no", "off", "disabled"})
 _MISSING: Any = object()
@@ -89,6 +93,11 @@ class FactoryPaths:
     @property
     def current_run_file(self) -> Path:
         return self.state_dir / "current_run.json"
+
+    @property
+    def reserved_run_file(self) -> Path:
+        """Run prepared by the fire workflow for the session it starts (synced)."""
+        return self.state_dir / "reserved_run.json"
 
     @property
     def brief_file(self) -> Path:
@@ -162,10 +171,12 @@ class SelectionSettings:
 
 @dataclass(frozen=True)
 class TriggerSettings:
-    """How the poll-based trigger re-fires a session that never claimed its run."""
+    """How ``plan.yml`` delays ``fire.yml`` until the slot (GitHub environment wait timer)."""
 
-    retrigger_after_minutes: int = 60
-    max_attempts: int = 2
+    environment: str = "factory-slot"
+    fire_workflow: str = "fire.yml"
+    #: What ``plan.yml`` does when it cannot set the wait timer (no ``FACTORY_ADMIN_TOKEN``).
+    fallback: FallbackPolicy = "dispatch"
 
 
 @dataclass(frozen=True)
@@ -395,9 +406,21 @@ def parse_settings(data: object, env: Mapping[str, str] | None = None) -> Settin
     selection_reader.finish()
 
     trigger_reader = root.section("trigger")
+    environment = trigger_reader.string("environment", "factory-slot")
+    if not ENVIRONMENT_PATTERN.fullmatch(environment):
+        raise ConfigError(f"settings.trigger.environment: invalid name {environment!r}")
+    fire_workflow = trigger_reader.string("fire_workflow", "fire.yml")
+    if not WORKFLOW_PATTERN.fullmatch(fire_workflow):
+        raise ConfigError("settings.trigger.fire_workflow: expected a file name such as fire.yml")
+    fallback = trigger_reader.string("fallback", "dispatch")
+    if fallback not in FALLBACK_POLICIES:
+        raise ConfigError(
+            "settings.trigger.fallback: expected one of " + ", ".join(FALLBACK_POLICIES)
+        )
     trigger = TriggerSettings(
-        retrigger_after_minutes=trigger_reader.integer("retrigger_after_minutes", 60, minimum=1),
-        max_attempts=trigger_reader.integer("max_attempts", 2, minimum=1, maximum=10),
+        environment=environment,
+        fire_workflow=fire_workflow,
+        fallback=fallback,
     )
     trigger_reader.finish()
 

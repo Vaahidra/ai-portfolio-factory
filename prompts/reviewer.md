@@ -18,9 +18,15 @@ Pull request:
 git push -u origin {{branch}}
 # Write the body to {{pr_body_path}}, then validate it (sections, no AI attribution):
 uv run --project "$FACTORY_DIR" python -m orchestrator lint-pr "{{pr_body_path}}"
-gh pr create --repo {{repo}} --base {{base_branch}} --head {{branch}} \
-  --title "<type(scope): summary>" --body-file "{{pr_body_path}}"
+# GraphQL is unavailable in this session: use the REST API only (no gh pr create / list).
+existing=$(gh api "repos/{{repo}}/pulls?state=open&head={{repo_owner}}:{{branch}}" --jq 'length')
+[ "$existing" = "0" ] || { echo "a pull request is already open for {{branch}}"; exit 1; }
+gh api --method POST repos/{{repo}}/pulls \
+  -f title="<type(scope): summary>" -f head={{branch}} -f base={{base_branch}} \
+  -F body=@"{{pr_body_path}}" --jq .html_url
 ```
+
+The printed `html_url` is the pull request URL to record. No `Co-Authored-By`, `Claude-Session:` trailer or claude.ai session link in commits or body.
 
 The body uses exactly these `##` headings, in this order, each with real content:
 

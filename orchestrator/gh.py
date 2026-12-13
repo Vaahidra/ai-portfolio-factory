@@ -15,7 +15,16 @@ import subprocess
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from orchestrator.config import REPO_PATH_PATTERN, REPO_PATTERN
+from orchestrator.config import (
+    ENVIRONMENT_PATTERN,
+    REPO_PATH_PATTERN,
+    REPO_PATTERN,
+    WORKFLOW_PATTERN,
+)
+
+#: GitHub accepts environment wait timers from 0 to 43200 minutes (30 days).
+MAX_WAIT_TIMER_MINUTES = 43_200
+_INPUT_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]{0,63}$")
 
 #: Executes ``gh <args>`` and returns stdout; raises :class:`GhError` on failure.
 Runner = Callable[[Sequence[str]], str]
@@ -31,11 +40,19 @@ class GhError(RuntimeError):
         self.status = status
 
 
-def subprocess_runner(binary: str = "gh", timeout: float = 60.0) -> Runner:
-    """Return a runner that executes the real ``gh`` binary (argv list, never a shell)."""
+def subprocess_runner(
+    binary: str = "gh", timeout: float = 60.0, token: str | None = None
+) -> Runner:
+    """Return a runner that executes the real ``gh`` binary (argv list, never a shell).
+
+    ``token`` authenticates this runner only (passed as ``GH_TOKEN`` in the child environment,
+    never on the command line, so it cannot leak through process listings or error messages).
+    """
 
     def run(args: Sequence[str]) -> str:
         env = {**os.environ, "GH_PROMPT_DISABLED": "1", "NO_COLOR": "1"}
+        if token:
+            env["GH_TOKEN"] = token
         try:
             completed = subprocess.run(
                 [binary, *args],
@@ -100,31 +117,46 @@ class GhClient:
     def open_pr_branches(self, repo: str) -> list[str]:
         """Head branch names of the open pull requests of ``repo``."""
         validate_repo(repo)
-        output = self._run(
+        payload = self.api(f"repos/{repo}/pulls?state=open&per_page=100")
+        if not isinstance(payload, list):
+            raise GhError(f"gh api repos/{repo}/pulls: expected a JSON array")
+        branches: list[str] = []
+        for item in payload:
+            head = item.get("head") if isinstance(item, dict) else None
+            ref = head.get("ref") if isinstance(head, dict) else None
+            if isinstance(ref, str):
+                branches.append(ref)
+        return branches
+
+    def set_environment_wait_timer(self, repo: str, environment: str, minutes: int) -> None:
+        """Create or update ``environment`` with a wait timer (needs Administration: write)."""
+        validate_repo(repo)
+        if not ENVIRONMENT_PATTERN.fullmatch(environment):
+            raise ValueError(f"invalid environment name: {environment!r}")
+        if not 0 <= minutes <= MAX_WAIT_TIMER_MINUTES:
+            raise ValueError(f"wait timer out of range: {minutes}")
+        self._run(
             [
-                "pr",
-                "list",
-                "--repo",
-                repo,
-                "--state",
-                "open",
-                "--limit",
-                "200",
-                "--json",
-                "headRefName",
+                "api",
+                "--method",
+                "PUT",
+                f"repos/{repo}/environments/{environment}",
+                "-F",
+                f"wait_timer={int(minutes)}",
             ]
         )
-        try:
-            items = json.loads(output or "[]")
-        except json.JSONDecodeError:
-            raise GhError(f"gh pr list --repo {repo}: response is not JSON") from None
-        if not isinstance(items, list):
-            raise GhError(f"gh pr list --repo {repo}: expected a JSON array")
-        return [
-            item["headRefName"]
-            for item in items
-            if isinstance(item, dict) and isinstance(item.get("headRefName"), str)
-        ]
+
+    def dispatch_workflow(self, repo: str, workflow: str, inputs: dict[str, str]) -> None:
+        """``gh workflow run`` on the default branch (needs ``actions: write``)."""
+        validate_repo(repo)
+        if not WORKFLOW_PATTERN.fullmatch(workflow):
+            raise ValueError(f"invalid workflow file: {workflow!r}")
+        args = ["workflow", "run", workflow, "--repo", repo]
+        for key, value in inputs.items():
+            if not _INPUT_NAME.fullmatch(key) or "\n" in value:
+                raise ValueError(f"invalid workflow input: {key!r}")
+            args += ["-f", f"{key}={value}"]
+        self._run(args)
 
     def releases(self, repo: str, per_page: int = 3) -> list[dict[str, Any]]:
         """Latest releases of ``repo`` (newest first)."""

@@ -31,6 +31,9 @@ def test_repository_configs_are_valid() -> None:
     assert settings.max_runtime_minutes == 45
     assert settings.max_runs_per_day == 1
     assert settings.github.state_branch == "state"
+    assert settings.trigger.environment == "factory-slot"
+    assert settings.trigger.fire_workflow == "fire.yml"
+    assert settings.trigger.fallback == "dispatch"
     assert len(settings.watch.repos) == 12
     assert [p.name for p in projects] == [
         "agentic-workflow-engine",
@@ -63,6 +66,10 @@ def test_unquoted_yaml_times_are_accepted() -> None:
         ({"github": {"factory_repo": "not a repo"}}, "owner/name"),
         ({"github": {"factory_repo": "Vaahidra/x", "state_branch": "main"}}, "refusing"),
         ({"watch": {"repos": ["ok/repo", "--bad"]}}, "owner/name"),
+        ({"trigger": {"environment": "../prod"}}, "invalid name"),
+        ({"trigger": {"fire_workflow": "fire.sh"}}, "file name"),
+        ({"trigger": {"fallback": "retry"}}, "dispatch, skip"),
+        ({"trigger": {"retrigger_after_minutes": 60}}, "unknown key"),
         ({"unexpected": 1}, "unknown key"),
     ],
 )

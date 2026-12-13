@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import random
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
@@ -13,16 +14,18 @@ from agents.providers import Completion, ProviderUnavailableError
 from orchestrator.budget import BudgetGuard, Ledger, RunLock
 from orchestrator.config import FactoryPaths, Project, Settings
 from orchestrator.execution_manager import (
+    EXIT_ERROR,
     EXIT_OK,
     EXIT_REFUSED,
     EXIT_STOP,
     ExecutionManager,
     UsageError,
 )
-from orchestrator.gh import GhClient
+from orchestrator.gh import GhClient, GhError
+from orchestrator.randomizer import Slot
 from orchestrator.storage import read_json, read_json_list, read_jsonl
-from orchestrator.trigger import TriggerError, TriggerReceipt, TriggerRequest
-from tests.conftest import PARIS, FakeGh, make_settings, paris, roadmap_text
+from orchestrator.trigger import DryRunTrigger, GitHubScheduler, TriggerError, TriggerReceipt
+from tests.conftest import PARIS, FakeGh, RecordingRunner, make_settings, paris, roadmap_text
 
 PROJECTS = (
     Project("alpha", "Vaahidra/alpha", 1, ("agents", "orchestration")),
@@ -88,7 +91,8 @@ class TestNext:
         assert "| Task | Add retry policy |" in brief
         assert "### Role: researcher" in brief
         assert "### Role: reviewer" in brief
-        assert "gh repo clone Vaahidra/alpha" in brief
+        assert 'git clone --depth 50 "https://github.com/Vaahidra/alpha.git"' in brief
+        assert "gh repo clone Vaahidra/alpha" not in brief
         assert "{{" not in brief
 
         assert read_json(factory_root.current_run_file, None)["project"] == "alpha"
@@ -378,69 +382,317 @@ class TestWatchAndStatus:
         assert payload["api_spent_month_eur"] == 0.0
 
 
-class RecordingBackend:
-    name = "fake_cloud"
+SESSION_URL = "https://claude.ai/code/session_01XYZ"
+FACTORY_REPO = "Vaahidra/ai-portfolio-factory"
+TODAY = date(2026, 12, 11)
+
+
+class FakeRoutine:
+    """Stands in for the routine endpoint: records the context text it receives."""
+
+    name = "fake_routine"
 
     def __init__(self, error: Exception | None = None) -> None:
-        self.requests: list[TriggerRequest] = []
+        self.texts: list[str] = []
         self.error = error
 
-    def fire(self, request: TriggerRequest) -> TriggerReceipt:
-        self.requests.append(request)
+    def fire(self, text: str) -> TriggerReceipt:
+        self.texts.append(text)
         if self.error:
             raise self.error
-        return TriggerReceipt(self.name, fired=True, status_code=202)
-
-
-class TestTrigger:
-    def test_waiting_before_the_slot(self, make_manager: ManagerFactory) -> None:
-        manager = make_manager()
-        backend = RecordingBackend()
-        result = manager.trigger(paris("2026-12-11 06:30"), backend=backend)
-        assert result.status == "waiting"
-        assert backend.requests == []
-
-    def test_fires_once_then_waits_for_the_session(self, make_manager: ManagerFactory) -> None:
-        manager = make_manager()
-        backend = RecordingBackend()
-        now = slot_time(manager)
-        assert manager.trigger(now, backend=backend).status == "fired"
-        assert manager.trigger(now + timedelta(minutes=20), backend=backend).status == "waiting"
-        assert len(backend.requests) == 1
-        assert backend.requests[0].reason == "due"
-        assert backend.requests[0].attempt == 1
-
-    def test_without_secrets_it_is_a_dry_run(self, make_manager: ManagerFactory) -> None:
-        manager = make_manager()
-        result = manager.trigger(slot_time(manager), env={})
-        assert result.status == "dry_run"
-        slot = manager.scheduler.get(date(2026, 12, 11))
-        assert slot is not None
-        assert slot.triggered_at is None
-
-    def test_failed_fire_is_retried_on_the_next_tick(self, make_manager: ManagerFactory) -> None:
-        manager = make_manager()
-        now = slot_time(manager)
-        failing = RecordingBackend(TriggerError("trigger endpoint answered HTTP 503"))
-        result = manager.trigger(now, backend=failing)
-        assert result.status == "trigger_failed"
-        assert result.exit_code == 1
-        assert manager.trigger(now + timedelta(minutes=20), backend=RecordingBackend()).status == (
-            "fired"
+        return TriggerReceipt(
+            self.name,
+            fired=True,
+            status_code=200,
+            session_id="session_01XYZ",
+            session_url=SESSION_URL,
         )
 
-    def test_session_claim_stops_the_trigger(self, make_manager: ManagerFactory) -> None:
+
+def github(
+    admin: RecordingRunner | None, actions: RecordingRunner | None = None
+) -> GitHubScheduler:
+    return GitHubScheduler(
+        repo=FACTORY_REPO,
+        environment="factory-slot",
+        workflow="fire.yml",
+        actions=GhClient(actions or RecordingRunner()),
+        admin=GhClient(admin) if admin is not None else None,
+    )
+
+
+def today_slot(manager: ExecutionManager) -> Slot:
+    slot = manager.scheduler.get(TODAY)
+    assert slot is not None
+    return slot
+
+
+class TestSchedule:
+    def test_dry_run_reports_the_delay_and_calls_nothing(
+        self, make_manager: ManagerFactory
+    ) -> None:
+        manager = make_manager()
+        now = paris("2026-12-11 07:05")
+        result = manager.schedule(now, dry_run=True)
+        payload = result.to_dict()
+        slot = today_slot(manager)
+        expected = math.ceil((slot.at(PARIS) - now).total_seconds() / 60)
+        assert result.status == "dry_run"
+        assert payload["delay_minutes"] == expected
+        assert payload["expected_start"] == slot.at(PARIS).isoformat(timespec="minutes")
+        assert slot.dispatched_at is None
+
+    def test_sets_the_timer_then_dispatches_fire(self, make_manager: ManagerFactory) -> None:
+        manager = make_manager()
+        admin, actions = RecordingRunner(), RecordingRunner()
+        result = manager.schedule(paris("2026-12-11 07:05"), github=github(admin, actions))
+        assert result.status == "scheduled"
+        assert result.exit_code == EXIT_OK
+        delay = result.to_dict()["delay_minutes"]
+        assert 55 <= delay <= 655  # 08:00-18:00 seen from 07:05
+        assert admin.calls[0][-1] == f"wait_timer={delay}"
+        assert actions.calls == [
+            ["workflow", "run", "fire.yml", "--repo", FACTORY_REPO, "-f", "date=2026-12-11"]
+        ]
+        slot = today_slot(manager)
+        assert slot.dispatched_at is not None
+        assert slot.wait_timer_minutes == delay
+        assert slot.status == "planned"
+
+    def test_planning_after_the_window_fires_without_delay(
+        self, make_manager: ManagerFactory
+    ) -> None:
+        manager = make_manager()
+        admin = RecordingRunner()
+        result = manager.schedule(paris("2026-12-11 19:30"), github=github(admin))
+        payload = result.to_dict()
+        assert result.status == "scheduled"
+        assert payload["catch_up"] is True
+        assert payload["delay_minutes"] == 0
+        assert admin.calls[0][-1] == "wait_timer=0"
+
+    def test_a_finished_day_is_not_dispatched(self, make_manager: ManagerFactory) -> None:
         manager = make_manager()
         now = slot_time(manager)
-        manager.trigger(now, backend=RecordingBackend())
-        manager.next(now + timedelta(minutes=2))
-        later = manager.trigger(now + timedelta(minutes=90), backend=RecordingBackend())
-        assert later.status == "waiting"
-        assert later.to_dict()["slot"]["reason"] == "already_running"
+        manager.scheduler.update(TODAY, now, status="done")
+        admin, actions = RecordingRunner(), RecordingRunner()
+        result = manager.schedule(now, github=github(admin, actions))
+        assert result.status == "already_done"
+        assert result.exit_code == EXIT_STOP
+        assert admin.calls == actions.calls == []
 
-    def test_kill_switch(self, make_manager: ManagerFactory) -> None:
-        result = make_manager(make_settings(enabled=False)).trigger(paris("2026-12-11 12:00"))
+    def test_fallback_skip_without_admin_token(self, make_manager: ManagerFactory) -> None:
+        manager = make_manager(make_settings(trigger={"fallback": "skip"}))
+        actions = RecordingRunner()
+        result = manager.schedule(paris("2026-12-11 07:05"), github=github(None, actions))
+        assert result.status == "not_dispatched"
+        assert result.exit_code == EXIT_STOP
+        assert actions.calls == []
+        assert "FACTORY_ADMIN_TOKEN" in (today_slot(manager).note or "")
+
+    def test_fallback_dispatch_without_admin_token(self, make_manager: ManagerFactory) -> None:
+        manager = make_manager()
+        actions = RecordingRunner()
+        result = manager.schedule(paris("2026-12-11 07:05"), github=github(None, actions))
+        payload = result.to_dict()
+        assert result.status == "scheduled"
+        assert payload["wait_timer_minutes"] is None
+        assert "FACTORY_ADMIN_TOKEN" in payload["warning"]
+        assert "expected_start" not in payload
+        assert len(actions.calls) == 1
+
+    def test_github_failure_is_reported_without_dispatch(
+        self, make_manager: ManagerFactory
+    ) -> None:
+        manager = make_manager()
+        admin = RecordingRunner(error=GhError("gh api: HTTP 403", status=403))
+        actions = RecordingRunner()
+        result = manager.schedule(paris("2026-12-11 07:05"), github=github(admin, actions))
+        assert result.status == "error"
+        assert result.exit_code == EXIT_ERROR
+        assert actions.calls == []
+        assert "403" in (today_slot(manager).error or "")
+
+    def test_kill_switch_draws_nothing(
+        self, make_manager: ManagerFactory, factory_root: FactoryPaths
+    ) -> None:
+        manager = make_manager(make_settings(enabled=False))
+        result = manager.schedule(paris("2026-12-11 07:05"), github=github(RecordingRunner()))
         assert result.status == "disabled"
+        assert not factory_root.schedule_file.exists()
+
+    def test_closes_yesterdays_unrecorded_run(self, make_manager: ManagerFactory) -> None:
+        manager = make_manager()
+        yesterday = paris("2026-12-10 14:00")
+        manager.scheduler.plan(paris("2026-12-10 07:00"))
+        manager.scheduler.update(yesterday.date(), yesterday, status="running", run_id="r1")
+        result = manager.schedule(paris("2026-12-11 07:05"), dry_run=True)
+        assert result.to_dict()["closed_stale_runs"] == ["2026-12-10"]
+        closed = manager.scheduler.get(yesterday.date())
+        assert closed is not None
+        assert closed.status == "failed"
+
+    def test_second_dispatch_is_flagged(self, make_manager: ManagerFactory) -> None:
+        manager = make_manager()
+        manager.schedule(paris("2026-12-11 07:05"), github=github(RecordingRunner()))
+        again = manager.schedule(paris("2026-12-11 07:30"), github=github(RecordingRunner()))
+        assert again.to_dict()["redispatch"] is True
+
+
+class TestFire:
+    def test_fires_the_routine_and_reserves_the_run(
+        self, make_manager: ManagerFactory, factory_root: FactoryPaths
+    ) -> None:
+        manager = make_manager()
+        routine = FakeRoutine()
+        now = slot_time(manager)
+        result = manager.fire(now, TODAY, routine=routine)
+        payload = result.to_dict()
+        assert result.status == "fired"
+        assert result.exit_code == EXIT_OK
+        assert payload["project"] == "alpha"
+        assert payload["receipt"]["session_url"] == SESSION_URL
+        assert len(routine.texts) == 1
+        for fragment in ("2026-12-11", "Vaahidra/alpha", "Add retry policy", "daily_run.md"):
+            assert fragment in routine.texts[0]
+        slot = today_slot(manager)
+        assert slot.status == "running"
+        assert slot.fired_at is not None
+        assert slot.claimed_at is None
+        assert slot.session_url == SESSION_URL
+        assert slot.run_id == payload["run_id"]
+        assert not factory_root.current_run_file.exists()  # the session claims, not the runner
+        assert manager.lock.active(now) is None
+
+    def test_the_started_session_takes_the_reserved_run_over(
+        self, make_manager: ManagerFactory, factory_root: FactoryPaths
+    ) -> None:
+        manager = make_manager()
+        now = slot_time(manager)
+        fired = manager.fire(now, TODAY, routine=FakeRoutine()).to_dict()
+        claimed = manager.next(now + timedelta(minutes=2))
+        payload = claimed.to_dict()
+        assert claimed.status == "ready"
+        assert payload["taken_over"] is True
+        assert payload["run_id"] == fired["run_id"]
+        assert factory_root.brief_file.exists()
+        slot = today_slot(manager)
+        assert slot.claimed_at is not None
+        assert slot.session_url == SESSION_URL  # kept from the fire step
+        assert manager.next(now + timedelta(minutes=5)).status == "resumed"
+
+    def test_a_second_session_cannot_claim_it_again(
+        self, make_manager: ManagerFactory, factory_root: FactoryPaths
+    ) -> None:
+        manager = make_manager()
+        now = slot_time(manager)
+        manager.fire(now, TODAY, routine=FakeRoutine())
+        manager.next(now + timedelta(minutes=2))
+        # another machine: same synced schedule, no local lock and no current run
+        manager.lock.release(today_slot(manager).run_id or "")
+        factory_root.current_run_file.unlink()
+        result = manager.next(now + timedelta(minutes=3))
+        assert result.status == "already_running"
+        assert result.to_dict()["session_url"] == SESSION_URL
+
+    def test_takeover_does_not_wait_for_the_slot(self, make_manager: ManagerFactory) -> None:
+        manager = make_manager()  # fallback without wait timer: fired before the slot
+        early = slot_time(manager) - timedelta(minutes=90)
+        assert manager.fire(early, TODAY, routine=FakeRoutine()).status == "fired"
+        assert manager.next(early + timedelta(minutes=1)).status == "ready"
+
+    def test_never_fires_twice(self, make_manager: ManagerFactory) -> None:
+        manager = make_manager()
+        routine = FakeRoutine()
+        now = slot_time(manager)
+        manager.fire(now, TODAY, routine=routine)
+        again = manager.fire(now + timedelta(minutes=1), TODAY, routine=routine)
+        assert again.status == "already_running"
+        assert again.exit_code == EXIT_STOP
+        assert len(routine.texts) == 1
+
+    def test_failed_fire_keeps_the_slot_planned_for_a_retry(
+        self, make_manager: ManagerFactory
+    ) -> None:
+        manager = make_manager()
+        now = slot_time(manager)
+        failing = FakeRoutine(TriggerError("routine endpoint answered HTTP 503"))
+        result = manager.fire(now, TODAY, routine=failing)
+        assert result.status == "fire_failed"
+        assert result.exit_code == EXIT_ERROR
+        slot = today_slot(manager)
+        assert slot.status == "planned"
+        assert "503" in (slot.error or "")
+        assert slot.fired_at is None
+        retry = manager.fire(now + timedelta(minutes=10), TODAY, routine=FakeRoutine())
+        assert retry.status == "fired"
+        assert today_slot(manager).error is None
+
+    def test_dry_run_changes_nothing(
+        self, make_manager: ManagerFactory, factory_root: FactoryPaths
+    ) -> None:
+        manager = make_manager()
+        now = slot_time(manager)
+        result = manager.fire(now, TODAY, routine=DryRunTrigger("dry run: not configured"))
+        payload = result.to_dict()
+        assert result.status == "dry_run"
+        assert result.exit_code == EXIT_OK
+        assert payload["receipt"]["fired"] is False
+        assert "Add retry policy" in payload["text"]
+        slot = today_slot(manager)
+        assert slot.status == "planned"
+        assert slot.fired_at is None
+        assert not factory_root.brief_file.exists()
+
+    def test_stale_dispatch_is_ignored(self, make_manager: ManagerFactory) -> None:
+        manager = make_manager()
+        routine = FakeRoutine()
+        result = manager.fire(slot_time(manager), date(2026, 12, 10), routine=routine)
+        assert result.status == "stale_dispatch"
+        assert result.exit_code == EXIT_STOP
+        assert routine.texts == []
+
+    def test_guards_apply_before_any_call(
+        self, make_manager: ManagerFactory, factory_root: FactoryPaths, gh: FakeGh
+    ) -> None:
+        routine = FakeRoutine()
+        now = paris("2026-12-11 12:00")
+        disabled = make_manager(make_settings(enabled=False)).fire(now, TODAY, routine=routine)
+        assert disabled.status == "disabled"
+        api = make_manager(make_settings(mode="anthropic_api")).fire(now, TODAY, routine=routine)
+        assert api.status == "refused"
+        assert api.exit_code == EXIT_REFUSED
+        assert routine.texts == []
+        assert gh.calls == []
+
+    def test_daily_quota_blocks_the_fire(self, make_manager: ManagerFactory) -> None:
+        manager = make_manager()
+        now = slot_time(manager)
+        manager.next(now)
+        manager.record(now + timedelta(minutes=30), "success")
+        routine = FakeRoutine()
+        result = manager.fire(now + timedelta(minutes=40), TODAY, routine=routine)
+        assert result.status in {"already_done", "limit_reached"}
+        assert routine.texts == []
+
+    def test_no_task_closes_the_day_without_a_session(
+        self, make_manager: ManagerFactory, gh: FakeGh
+    ) -> None:
+        gh.files.clear()
+        manager = make_manager()
+        routine = FakeRoutine()
+        result = manager.fire(slot_time(manager), TODAY, routine=routine)
+        assert result.status == "no_task"
+        assert routine.texts == []
+        assert today_slot(manager).status == "skipped"
+
+    def test_local_lock_blocks_the_fire(self, make_manager: ManagerFactory) -> None:
+        manager = make_manager()
+        now = slot_time(manager)
+        manager.lock.acquire("someone-else", now)
+        result = manager.fire(now, TODAY, routine=FakeRoutine())
+        assert result.status == "locked"
+        assert result.exit_code == EXIT_REFUSED
 
 
 def test_lock_ttl_matches_settings(make_manager: ManagerFactory) -> None:

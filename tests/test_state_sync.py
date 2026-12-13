@@ -136,18 +136,34 @@ class TestPushAndPull:
 
     def test_concurrent_writers_are_merged(self, origin: Path, tmp_path: Path) -> None:
         session = clone(origin, tmp_path, "session")
-        ticker = clone(origin, tmp_path, "ticker")
-        write_state(ticker, {"2026-12-11": slot("14:37", triggered_at="t")}, ['{"timestamp": "a"}'])
-        push_state(ticker, "state", "tick")
-        # the session started from an older state and never pulled the tick
-        write_state(session, {"2026-12-11": slot("14:37", "running")}, ['{"timestamp": "b"}'])
+        runner = clone(origin, tmp_path, "runner")
+        fired = slot(
+            "14:37",
+            "running",
+            fired_at="2026-12-11T13:37:05+00:00",
+            session_url="https://claude.ai/code/session_01",
+            updated_at="2026-12-11T13:37:05+00:00",
+        )
+        write_state(runner, {"2026-12-11": fired}, ['{"timestamp": "a"}'])
+        push_state(runner, "state", "fire")
+        # the session claimed from an older state and never pulled the fire step
+        claimed = slot(
+            "14:37",
+            "running",
+            claimed_at="2026-12-11T13:38:00+00:00",
+            updated_at="2026-12-11T13:38:00+00:00",
+        )
+        write_state(session, {"2026-12-11": claimed}, ['{"timestamp": "b"}'])
         result = push_state(session, "state", "claim")
         assert result.pushed
 
         final = clone(origin, tmp_path, "final")
         pull_state(final, "state")
         schedule = json.loads((final / "state" / "schedule.json").read_text(encoding="utf-8"))
-        assert schedule["2026-12-11"]["status"] == "running"
+        merged = schedule["2026-12-11"]
+        assert merged["status"] == "running"
+        assert merged["claimed_at"] == "2026-12-11T13:38:00+00:00"
+        assert merged["session_url"] == "https://claude.ai/code/session_01"
         ledger = (final / "logs" / "usage.jsonl").read_text(encoding="utf-8").splitlines()
         assert ledger == ['{"timestamp": "a"}', '{"timestamp": "b"}']
 
@@ -168,18 +184,37 @@ class TestPushAndPull:
 
 class TestMerges:
     def test_most_advanced_status_wins(self) -> None:
-        planned = slot("10:00", trigger_attempts=1, triggered_at="2026-12-11T09:00:00+00:00")
+        planned = slot("10:00", error="fire failed", updated_at="2026-12-11T09:10:00+00:00")
         running = slot("10:00", "running", updated_at="2026-12-11T09:05:00+00:00")
         done = slot("10:00", "done", updated_at="2026-12-11T09:40:00+00:00")
-        assert merge_slot(planned, running)["status"] == "running"
+        assert merge_slot(planned, running) == running  # a newer planned copy cannot win
         assert merge_slot(done, running)["status"] == "done"
 
     def test_two_planned_draws_keep_the_first_published(self) -> None:
         early = {**slot("10:00"), "drawn_at": "2026-12-11T05:00:00+00:00"}
-        late = {**slot("15:00", trigger_attempts=2), "drawn_at": "2026-12-11T06:00:00+00:00"}
-        merged = merge_slot(late, early)
-        assert merged["time"] == "10:00"
-        assert merged["trigger_attempts"] == 2
+        late = {**slot("15:00", dispatched_at="x"), "drawn_at": "2026-12-11T06:00:00+00:00"}
+        assert merge_slot(late, early) == early
+        assert merge_slot(early, late) == early
+
+    def test_same_draw_keeps_the_newest_and_fills_missing_fields(self) -> None:
+        dispatched = slot(
+            "10:00",
+            dispatched_at="2026-12-11T05:05:00+00:00",
+            wait_timer_minutes=175,
+            updated_at="2026-12-11T05:05:00+00:00",
+        )
+        failed_fire = slot("10:00", error="HTTP 503", updated_at="2026-12-11T09:00:00+00:00")
+        merged = merge_slot(dispatched, failed_fire)
+        assert merged["error"] == "HTTP 503"
+        assert merged["wait_timer_minutes"] == 175
+        assert merge_slot(failed_fire, dispatched) == merged
+
+    def test_merge_is_idempotent(self) -> None:
+        local = slot("10:00", "running", claimed_at="c", updated_at="2026-12-11T09:05:00+00:00")
+        remote = slot("10:00", "running", fired_at="f", updated_at="2026-12-11T09:00:00+00:00")
+        once = merge_slot(local, remote)
+        assert merge_slot(once, remote) == once
+        assert merge_slot(once, once) == once
 
     def test_terminal_conflict_keeps_the_latest_update(self) -> None:
         failed = slot("10:00", "failed", updated_at="2026-12-11T10:00:00+00:00")

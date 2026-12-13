@@ -2,6 +2,10 @@
 
 Every decision here is deterministic Python. The only "intelligence" is the Claude Code session
 that later executes the brief.
+
+Daily flow: ``schedule`` (plan workflow) sets the wait timer and dispatches the fire workflow;
+``fire`` reserves today's run and starts the cloud session; the session's ``next`` claims the
+reserved run, writes the brief and works; ``record`` closes the run.
 """
 
 from __future__ import annotations
@@ -39,8 +43,8 @@ from orchestrator.project_selector import (
     ScoredProject,
     rank_projects,
 )
-from orchestrator.randomizer import TERMINAL_STATUSES, DailyScheduler
-from orchestrator.state_sync import SyncError, push_state
+from orchestrator.randomizer import TERMINAL_STATUSES, DailyScheduler, Slot
+from orchestrator.state_sync import SyncError
 from orchestrator.storage import (
     parse_iso,
     read_json,
@@ -60,10 +64,11 @@ from orchestrator.task_manager import (
 )
 from orchestrator.trigger import (
     DryRunTrigger,
-    TriggerBackend,
+    GitHubScheduler,
+    RoutineTrigger,
     TriggerError,
-    TriggerRequest,
-    backend_from_env,
+    routine_text,
+    schedule_next,
 )
 from orchestrator.watch import build_digest, fetch_all, snapshot
 
@@ -134,8 +139,6 @@ class ExecutionManager:
             tz=self.tz,
             window=settings.window,
             min_gap_minutes=settings.min_gap_minutes,
-            retrigger_after=timedelta(minutes=settings.trigger.retrigger_after_minutes),
-            max_trigger_attempts=settings.trigger.max_attempts,
             rng=rng,
         )
         self._provider_factory: ProviderFactory = provider_factory or build_provider
@@ -186,12 +189,16 @@ class ExecutionManager:
     # --------------------------------------------------------------------- next
 
     def next(self, now: datetime, *, force: bool = False) -> CommandResult:
-        """Select today's project and task, write ``state/brief.md``, take the run lock."""
+        """Claim today's run: select project and task, write ``state/brief.md``, take the lock.
+
+        A run reserved by ``fire`` is taken over by the session it started: same run id, same
+        brief, no new selection (so no GitHub call), and no wait for the slot once fired.
+        """
         local_now = self._local(now)
         today = local_now.date()
-        enabled = self.guard.check_enabled()
-        if not enabled.allowed:
-            return CommandResult("disabled", {"message": enabled.message}, EXIT_STOP)
+        stop = self._check_enabled()
+        if stop is not None:
+            return stop
 
         current = self._current_run()
         if current is not None and current.get("date") == today.isoformat():
@@ -200,6 +207,83 @@ class ExecutionManager:
                 return CommandResult("resumed", current)
 
         slot = self.scheduler.get(today)
+        reservation = self._reservation(today, slot)
+        if reservation is None:
+            stop = self._check_slot_open(today)
+            if stop is not None:
+                return stop
+        stop = self._check_run_guards(today)
+        if stop is not None:
+            return stop
+
+        decision = self.scheduler.plan(now)
+        fired = slot is not None and slot.fired_at is not None
+        if not (decision.due or force or (reservation is not None and fired)):
+            return CommandResult(
+                "not_due",
+                {"message": "the slot has not been reached yet", "slot": decision.to_dict(self.tz)},
+                EXIT_STOP,
+            )
+
+        run_id = str(reservation["run_id"]) if reservation else f"{today:%Y%m%d}-{local_now:%H%M}"
+        try:
+            self.lock.acquire(run_id, now)
+        except LockHeldError as exc:
+            return CommandResult("locked", {"message": str(exc)}, EXIT_REFUSED)
+        try:
+            if reservation is not None:
+                return self._take_over(now, today, reservation)
+            return self._start_run(now, local_now, run_id)
+        except BaseException:
+            self.lock.release(run_id)
+            raise
+
+    def _reservation(self, today: date, slot: Slot | None) -> dict[str, Any] | None:
+        """The run ``fire`` prepared for today, if no session has claimed it yet."""
+        if (
+            slot is None
+            or slot.run_id is None
+            or slot.claimed_at is not None
+            or slot.status not in {"planned", "running"}
+            or not self.paths.brief_file.exists()
+        ):
+            return None
+        data = read_json(self.paths.reserved_run_file, None)
+        if not isinstance(data, dict):
+            return None
+        task = data.get("task")
+        valid = (
+            data.get("run_id") == slot.run_id
+            and data.get("date") == today.isoformat()
+            and all(isinstance(data.get(key), str) for key in ("project", "repo", "branch"))
+            and isinstance(task, dict)
+            and isinstance(task.get("title"), str)
+        )
+        return data if valid else None
+
+    def _take_over(self, now: datetime, today: date, reservation: dict[str, Any]) -> CommandResult:
+        write_json(self.paths.current_run_file, reservation)
+        self.scheduler.update(
+            today,
+            now,
+            status="running",
+            run_id=str(reservation["run_id"]),
+            project=str(reservation["project"]),
+            task=str(reservation["task"]["title"]),
+            claimed_at=utc_iso(now),
+            error=None,
+        )
+        return CommandResult("ready", {**reservation, "taken_over": True})
+
+    def _check_enabled(self) -> CommandResult | None:
+        enabled = self.guard.check_enabled()
+        if not enabled.allowed:
+            return CommandResult("disabled", {"message": enabled.message}, EXIT_STOP)
+        return None
+
+    def _check_slot_open(self, today: date) -> CommandResult | None:
+        """Stop when today's run already started or ended."""
+        slot = self.scheduler.get(today)
         if slot is not None and slot.status == "running":
             return CommandResult(
                 "already_running",
@@ -207,6 +291,7 @@ class ExecutionManager:
                     "message": "today's run was started by another session; if it crashed, "
                     "close it with `record --outcome failed --notes ...`",
                     "run_id": slot.run_id,
+                    "session_url": slot.session_url,
                 },
                 EXIT_STOP,
             )
@@ -216,7 +301,10 @@ class ExecutionManager:
                 {"message": f"today's slot is already {slot.status}"},
                 EXIT_STOP,
             )
+        return None
 
+    def _check_run_guards(self, today: date) -> CommandResult | None:
+        """Daily run limit, budget/mode guard, and an executor able to use tools."""
         runs = self.guard.check_daily_runs(today)
         if not runs.allowed:
             return CommandResult("limit_reached", {"message": runs.message}, EXIT_STOP)
@@ -236,27 +324,38 @@ class ExecutionManager:
                 },
                 EXIT_REFUSED,
             )
+        return None
 
-        decision = self.scheduler.plan(now)
-        if not decision.due and not force:
-            return CommandResult(
-                "not_due",
-                {"message": "the slot has not been reached yet", "slot": decision.to_dict(self.tz)},
-                EXIT_STOP,
+    def _skip_without_task(
+        self, now: datetime, today: date, run_id: str, selection: Selection
+    ) -> CommandResult:
+        note = "; ".join(f"{name}: {reason}" for name, reason in selection.skipped)
+        note = ("no eligible task. " + note)[:500]
+        self.ledger.append(
+            UsageRecord(
+                timestamp=utc_iso(now),
+                date=today.isoformat(),
+                outcome="skipped",
+                mode=self.settings.mode,
+                run_id=run_id,
+                model=self.settings.model,
+                note=note,
             )
+        )
+        self.scheduler.update(today, now, status="skipped", run_id=run_id, note=note)
+        return CommandResult(
+            "no_task",
+            {"message": note, "skipped": [list(item) for item in selection.skipped]},
+            EXIT_STOP,
+        )
 
-        run_id = f"{today:%Y%m%d}-{local_now:%H%M}"
-        try:
-            self.lock.acquire(run_id, now)
-        except LockHeldError as exc:
-            return CommandResult("locked", {"message": str(exc)}, EXIT_REFUSED)
-        try:
-            return self._start_run(now, local_now, run_id)
-        except BaseException:
-            self.lock.release(run_id)
-            raise
+    def _prepare(
+        self, now: datetime, local_now: datetime, run_id: str
+    ) -> tuple[CommandResult, dict[str, Any]]:
+        """Select project and task and write ``state/brief.md``.
 
-    def _start_run(self, now: datetime, local_now: datetime, run_id: str) -> CommandResult:
+        Returns the command result (``ready`` or ``no_task``) and the run record to persist.
+        """
         today = local_now.date()
         selection = self.select(today)
         if (
@@ -265,26 +364,7 @@ class ExecutionManager:
             or selection.roadmap is None
             or selection.selected is None
         ):
-            note = "; ".join(f"{name}: {reason}" for name, reason in selection.skipped)
-            note = ("no eligible task. " + note)[:500]
-            self.ledger.append(
-                UsageRecord(
-                    timestamp=utc_iso(now),
-                    date=today.isoformat(),
-                    outcome="skipped",
-                    mode=self.settings.mode,
-                    run_id=run_id,
-                    model=self.settings.model,
-                    note=note,
-                )
-            )
-            self.scheduler.update(today, now, status="skipped", run_id=run_id, note=note)
-            self.lock.release(run_id)
-            return CommandResult(
-                "no_task",
-                {"message": note, "skipped": [list(item) for item in selection.skipped]},
-                EXIT_STOP,
-            )
+            return self._skip_without_task(now, today, run_id, selection), {}
 
         project, task = selection.project, selection.task
         run = RunContext(
@@ -324,11 +404,7 @@ class ExecutionManager:
             "brief_path": "state/brief.md",
             "watch_path": "state/watch.md",
         }
-        write_json(self.paths.current_run_file, payload)
-        self.scheduler.update(
-            today, now, status="running", run_id=run_id, project=project.name, task=task.title
-        )
-        return CommandResult(
+        result = CommandResult(
             "ready",
             {
                 **payload,
@@ -339,6 +415,26 @@ class ExecutionManager:
                 "skipped": [list(item) for item in selection.skipped],
             },
         )
+        return result, payload
+
+    def _start_run(self, now: datetime, local_now: datetime, run_id: str) -> CommandResult:
+        """Prepare a run and claim it for this session (the lock is already held)."""
+        result, payload = self._prepare(now, local_now, run_id)
+        if result.status != "ready":
+            self.lock.release(run_id)
+            return result
+        write_json(self.paths.current_run_file, payload)
+        self.scheduler.update(
+            local_now.date(),
+            now,
+            status="running",
+            run_id=run_id,
+            project=payload["project"],
+            task=payload["task"]["title"],
+            claimed_at=utc_iso(now),
+            error=None,
+        )
+        return result
 
     def select(self, today: date) -> Selection:
         """Load every roadmap, drop projects without an available task, rank the rest."""
@@ -508,7 +604,6 @@ class ExecutionManager:
         released = self.lock.release(run_id)
         self.paths.current_run_file.unlink(missing_ok=True)
         tomorrow = self.scheduler.plan(now, local_now.date() + timedelta(days=1))
-        # Push-model hook: call trigger.schedule_next(tomorrow.slot) once such a backend exists.
         overran = duration_s is not None and self.guard.runtime_exceeded(duration_s)
         return CommandResult(
             "recorded",
@@ -600,49 +695,191 @@ class ExecutionManager:
             },
         )
 
-    # ------------------------------------------------------------------ trigger
+    # ----------------------------------------------------------------- schedule
 
-    def trigger(
+    def schedule(
         self,
         now: datetime,
         *,
+        github: GitHubScheduler | None = None,
         dry_run: bool = False,
-        sync: bool = False,
-        backend: TriggerBackend | None = None,
-        env: Mapping[str, str] | None = None,
     ) -> CommandResult:
-        """Poll-model tick: plan today's slot and fire the cloud session when it is due."""
-        if not self.settings.enabled:
-            return CommandResult("disabled", {"message": "kill switch engaged"})
+        """Plan workflow (once a day): draw today's slot, set the wait timer, dispatch fire.yml.
+
+        The delay is the whole minutes left before the slot, or 0 when the slot has already
+        passed (late or catch-up planning). ``github`` is required unless ``dry_run``.
+        """
+        stop = self._check_enabled()
+        if stop is not None:
+            return stop
+        closed = self.scheduler.close_stale_runs(now)
         decision = self.scheduler.plan(now)
-        slot_info = decision.to_dict(self.tz)
-        if not decision.run_now:
-            return CommandResult("waiting", {"slot": slot_info})
         slot = decision.slot
-        request = TriggerRequest(
-            day=slot.day,
-            slot_time=slot.start.strftime("%H:%M"),
-            reason=decision.reason,
-            attempt=slot.trigger_attempts + 1,
-            factory_repo=self.settings.github.factory_repo,
-        )
-        chosen = DryRunTrigger() if dry_run else (backend or backend_from_env(env))
-        if isinstance(chosen, DryRunTrigger):
+        info: dict[str, Any] = {**decision.to_dict(self.tz), "closed_stale_runs": closed}
+        if slot.status != "planned":
+            return CommandResult(decision.reason, info, EXIT_STOP)
+        info["redispatch"] = slot.dispatched_at is not None
+        expected = self._local(now) + timedelta(minutes=decision.delay_minutes)
+        if dry_run:
             return CommandResult(
-                "dry_run", {"slot": slot_info, "receipt": chosen.fire(request).to_dict()}
+                "dry_run",
+                {
+                    **info,
+                    "expected_start": expected.isoformat(timespec="minutes"),
+                    "message": "dry run: no wait timer set, nothing dispatched",
+                },
             )
-        self.scheduler.mark_triggered(slot.day, now)
+        if github is None:
+            raise UsageError("schedule needs a GitHub scheduler unless dry_run is set")
         try:
-            if sync:  # persist the claim before firing: a retried tick will not fire twice
-                push_state(
-                    self.paths.root,
-                    self.settings.github.state_branch,
-                    f"chore(state): trigger {slot.day.isoformat()} {request.slot_time}",
-                )
-            receipt = chosen.fire(request)
-        except (TriggerError, SyncError) as exc:
-            self.scheduler.mark_trigger_failed(slot.day, now, str(exc))
-            return CommandResult(
-                "trigger_failed", {"slot": slot_info, "error": str(exc)}, EXIT_ERROR
+            receipt = schedule_next(
+                slot,
+                delay_minutes=decision.delay_minutes,
+                scheduler=github,
+                fallback=self.settings.trigger.fallback,
             )
-        return CommandResult("fired", {"slot": slot_info, "receipt": receipt.to_dict()})
+        except (GhError, ValueError) as exc:
+            message = f"schedule failed: {exc}"[:300]
+            self.scheduler.update(slot.day, now, error=message)
+            return CommandResult("error", {**info, "message": message}, EXIT_ERROR)
+        payload = {**info, **receipt.to_dict()}
+        if not receipt.dispatched:
+            self.scheduler.update(slot.day, now, note=receipt.warning)
+            return CommandResult("not_dispatched", payload, EXIT_STOP)
+        self.scheduler.update(
+            slot.day,
+            now,
+            dispatched_at=utc_iso(now),
+            wait_timer_minutes=receipt.wait_timer_minutes,
+            error=None,
+        )
+        if receipt.wait_timer_minutes is not None:
+            payload["expected_start"] = expected.isoformat(timespec="minutes")
+        return CommandResult("scheduled", payload)
+
+    # --------------------------------------------------------------------- fire
+
+    def fire(
+        self,
+        now: datetime,
+        day: date,
+        *,
+        routine: RoutineTrigger,
+        publish: Callable[[str], object] | None = None,
+    ) -> CommandResult:
+        """Fire workflow (at the slot): guards, reserve the run, start the cloud session.
+
+        No slot-time check: the environment wait timer already decided when to start, and a
+        manual dispatch is a deliberate decision. The reservation (brief, run record, run id on
+        the slot) is published with ``publish`` *before* the routine is called, so the session
+        always finds it; the slot only becomes ``running`` once the routine accepted the call,
+        so a failed call leaves it ``planned`` for a retry.
+        """
+        local_now = self._local(now)
+        today = local_now.date()
+        if day != today:
+            return CommandResult(
+                "stale_dispatch",
+                {"message": f"dispatched for {day.isoformat()}, today is {today.isoformat()}"},
+                EXIT_STOP,
+            )
+        stop = (
+            self._check_enabled() or self._check_slot_open(today) or self._check_run_guards(today)
+        )
+        if stop is not None:
+            return stop
+        lease = self.lock.active(now)
+        if lease is not None:
+            return CommandResult(
+                "locked", {"message": f"run {lease.run_id} holds the local lock"}, EXIT_REFUSED
+            )
+        slot = self.scheduler.plan(now).slot  # drawn on the fly for a manual dispatch
+        slot_time = slot.start.strftime("%H:%M")
+        run_id = f"{today:%Y%m%d}-{local_now:%H%M}"
+
+        if isinstance(routine, DryRunTrigger):
+            return self._fire_preview(today, slot_time, run_id, routine)
+
+        result, payload = self._prepare(now, local_now, run_id)
+        if result.status != "ready":
+            return result
+        text = routine_text(payload, slot_time, self.settings.timezone)
+        summary: dict[str, Any] = {
+            "date": today.isoformat(),
+            "time": slot_time,
+            "run_id": run_id,
+            "project": payload["project"],
+            "repo": payload["repo"],
+            "branch": payload["branch"],
+            "task": payload["task"]["title"],
+            "text": text,
+        }
+        write_json(self.paths.reserved_run_file, payload)
+        self.scheduler.update(
+            today,
+            now,
+            run_id=run_id,
+            project=payload["project"],
+            task=payload["task"]["title"],
+            claimed_at=None,
+            error=None,
+        )
+        if publish is not None:
+            try:
+                publish(f"chore(state): reserve {today.isoformat()} {slot_time}")
+            except SyncError as exc:
+                message = f"reservation not published, nothing fired: {exc}"[:300]
+                self.scheduler.update(today, now, error=message)
+                return CommandResult("error", {**summary, "message": message}, EXIT_ERROR)
+        try:
+            receipt = routine.fire(text)
+        except TriggerError as exc:
+            self.scheduler.update(today, now, error=f"fire failed: {exc}"[:300])
+            return CommandResult("fire_failed", {**summary, "error": str(exc)}, EXIT_ERROR)
+        updated = self.scheduler.update(
+            today,
+            now,
+            status="running",
+            fired_at=utc_iso(now),
+            session_id=receipt.session_id,
+            session_url=receipt.session_url,
+        )
+        return CommandResult(
+            "fired", {**summary, "receipt": receipt.to_dict(), "slot": updated.to_dict()}
+        )
+
+    def _fire_preview(
+        self, today: date, slot_time: str, run_id: str, routine: DryRunTrigger
+    ) -> CommandResult:
+        """Dry run: the selection and the text that would be sent; nothing is written."""
+        selection = self.select(today)
+        if selection.project is None or selection.task is None:
+            return CommandResult(
+                "dry_run",
+                {
+                    "message": "no eligible task: the real run would skip the day",
+                    "skipped": [list(item) for item in selection.skipped],
+                },
+            )
+        branch = branch_name(self.settings.github.branch_prefix, today, selection.task.slug)
+        preview = {
+            "date": today.isoformat(),
+            "repo": selection.project.repo,
+            "branch": branch,
+            "task": selection.task.to_dict(),
+        }
+        text = routine_text(preview, slot_time, self.settings.timezone)
+        return CommandResult(
+            "dry_run",
+            {
+                "date": today.isoformat(),
+                "time": slot_time,
+                "run_id": run_id,
+                "project": selection.project.name,
+                "repo": selection.project.repo,
+                "branch": branch,
+                "task": selection.task.title,
+                "text": text,
+                "receipt": routine.fire(text).to_dict(),
+            },
+        )

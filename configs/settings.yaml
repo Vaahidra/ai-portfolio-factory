@@ -45,9 +45,13 @@ selection:
   repeat_penalty: 100.0     # large enough to act as a hard rule
 
 trigger:
-  # Fire the cloud session again if it never claimed the run after this delay.
-  retrigger_after_minutes: 60
-  max_attempts: 2
+  # plan.yml (once a day) sets this environment's wait timer to the minutes left before the
+  # slot, then dispatches fire.yml, whose job waits on the environment without using a runner.
+  environment: factory-slot
+  fire_workflow: fire.yml
+  # Without the FACTORY_ADMIN_TOKEN secret the wait timer cannot be set:
+  # dispatch = fire right away (no random time that day) | skip = do not run that day.
+  fallback: dispatch
 
 github:
   factory_repo: Vaahidra/ai-portfolio-factory

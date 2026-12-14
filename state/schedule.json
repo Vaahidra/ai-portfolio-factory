@@ -12,9 +12,13 @@
   },
   "2026-12-14": {
     "catch_up": false,
+    "claimed_at": "2026-12-14T11:10:54+00:00",
     "drawn_at": "2026-12-13T17:54:24+00:00",
-    "status": "planned",
+    "project": "advanced-rag-engine",
+    "run_id": "20261214-1210",
+    "status": "running",
+    "task": "Add a `docker-compose.yml` for Qdrant and a CI integration job that indexes the bundled corpus against a real server",
     "time": "12:10",
-    "updated_at": "2026-12-13T17:54:24+00:00"
+    "updated_at": "2026-12-14T11:10:54+00:00"
   }
 }

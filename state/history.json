@@ -10,5 +10,17 @@
     "run_id": "20261213-1852",
     "task": "Checkpoint and resume: serialize `State` to JSON after each step through a `Checkpointer` protocol (file and in-memory backends) and resume a run from the last checkpoint",
     "task_slug": "checkpoint-and-resume-serialize-state-to-json"
+  },
+  {
+    "branch": "factory/2026-12-14-add-a-docker-compose-yml-for-qdrant-and-a-ci",
+    "date": "2026-12-14",
+    "duration_s": 100.3,
+    "outcome": "success",
+    "pr_url": "https://github.com/Vaahidra/advanced-rag-engine/pull/1",
+    "project": "advanced-rag-engine",
+    "recorded_at": "2026-12-14T11:12:34+00:00",
+    "run_id": "20261214-1210",
+    "task": "Add a `docker-compose.yml` for Qdrant and a CI integration job that indexes the bundled corpus against a real server",
+    "task_slug": "add-a-docker-compose-yml-for-qdrant-and-a-ci"
   }
 ]

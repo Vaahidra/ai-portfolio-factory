@@ -24,8 +24,22 @@ from orchestrator.execution_manager import (
 from orchestrator.gh import GhClient, GhError
 from orchestrator.randomizer import Slot
 from orchestrator.storage import read_json, read_json_list, read_jsonl
-from orchestrator.trigger import DryRunTrigger, GitHubScheduler, TriggerError, TriggerReceipt
-from tests.conftest import PARIS, FakeGh, RecordingRunner, make_settings, paris, roadmap_text
+from orchestrator.trigger import (
+    DryRunTrigger,
+    GitHubScheduler,
+    TriggerError,
+    TriggerReceipt,
+    routine_from_env,
+)
+from tests.conftest import (
+    PARIS,
+    ActionsRunner,
+    FakeGh,
+    RecordingRunner,
+    make_settings,
+    paris,
+    roadmap_text,
+)
 
 PROJECTS = (
     Project("alpha", "Vaahidra/alpha", 1, ("agents", "orchestration")),
@@ -409,14 +423,12 @@ class FakeRoutine:
         )
 
 
-def github(
-    admin: RecordingRunner | None, actions: RecordingRunner | None = None
-) -> GitHubScheduler:
+def github(admin: RecordingRunner | None, actions: ActionsRunner | None = None) -> GitHubScheduler:
     return GitHubScheduler(
         repo=FACTORY_REPO,
         environment="factory-slot",
         workflow="fire.yml",
-        actions=GhClient(actions or RecordingRunner()),
+        actions=GhClient(actions or ActionsRunner()),
         admin=GhClient(admin) if admin is not None else None,
     )
 
@@ -444,14 +456,14 @@ class TestSchedule:
 
     def test_sets_the_timer_then_dispatches_fire(self, make_manager: ManagerFactory) -> None:
         manager = make_manager()
-        admin, actions = RecordingRunner(), RecordingRunner()
+        admin, actions = ActionsRunner(), ActionsRunner()
         result = manager.schedule(paris("2026-12-11 07:05"), github=github(admin, actions))
         assert result.status == "scheduled"
         assert result.exit_code == EXIT_OK
         delay = result.to_dict()["delay_minutes"]
         assert 55 <= delay <= 655  # 08:00-18:00 seen from 07:05
         assert admin.calls[0][-1] == f"wait_timer={delay}"
-        assert actions.calls == [
+        assert actions.dispatches == [
             ["workflow", "run", "fire.yml", "--repo", FACTORY_REPO, "-f", "date=2026-12-11"]
         ]
         slot = today_slot(manager)
@@ -475,7 +487,7 @@ class TestSchedule:
         manager = make_manager()
         now = slot_time(manager)
         manager.scheduler.update(TODAY, now, status="done")
-        admin, actions = RecordingRunner(), RecordingRunner()
+        admin, actions = ActionsRunner(), ActionsRunner()
         result = manager.schedule(now, github=github(admin, actions))
         assert result.status == "already_done"
         assert result.exit_code == EXIT_STOP
@@ -483,34 +495,34 @@ class TestSchedule:
 
     def test_fallback_skip_without_admin_token(self, make_manager: ManagerFactory) -> None:
         manager = make_manager(make_settings(trigger={"fallback": "skip"}))
-        actions = RecordingRunner()
+        actions = ActionsRunner()
         result = manager.schedule(paris("2026-12-11 07:05"), github=github(None, actions))
         assert result.status == "not_dispatched"
         assert result.exit_code == EXIT_STOP
-        assert actions.calls == []
+        assert actions.dispatches == []
         assert "FACTORY_ADMIN_TOKEN" in (today_slot(manager).note or "")
 
     def test_fallback_dispatch_without_admin_token(self, make_manager: ManagerFactory) -> None:
         manager = make_manager()
-        actions = RecordingRunner()
+        actions = ActionsRunner()
         result = manager.schedule(paris("2026-12-11 07:05"), github=github(None, actions))
         payload = result.to_dict()
         assert result.status == "scheduled"
         assert payload["wait_timer_minutes"] is None
         assert "FACTORY_ADMIN_TOKEN" in payload["warning"]
         assert "expected_start" not in payload
-        assert len(actions.calls) == 1
+        assert len(actions.dispatches) == 1
 
     def test_github_failure_is_reported_without_dispatch(
         self, make_manager: ManagerFactory
     ) -> None:
         manager = make_manager()
         admin = RecordingRunner(error=GhError("gh api: HTTP 403", status=403))
-        actions = RecordingRunner()
+        actions = ActionsRunner()
         result = manager.schedule(paris("2026-12-11 07:05"), github=github(admin, actions))
         assert result.status == "error"
         assert result.exit_code == EXIT_ERROR
-        assert actions.calls == []
+        assert actions.dispatches == []
         assert "403" in (today_slot(manager).error or "")
 
     def test_kill_switch_draws_nothing(
@@ -532,11 +544,189 @@ class TestSchedule:
         assert closed is not None
         assert closed.status == "failed"
 
-    def test_second_dispatch_is_flagged(self, make_manager: ManagerFactory) -> None:
+    def test_second_dispatch_is_refused_unless_forced(self, make_manager: ManagerFactory) -> None:
         manager = make_manager()
         manager.schedule(paris("2026-12-11 07:05"), github=github(RecordingRunner()))
-        again = manager.schedule(paris("2026-12-11 07:30"), github=github(RecordingRunner()))
-        assert again.to_dict()["redispatch"] is True
+        admin, actions = RecordingRunner(), ActionsRunner()
+        again = manager.schedule(paris("2026-12-11 07:30"), github=github(admin, actions))
+        assert again.status == "already_dispatched"
+        assert again.exit_code == EXIT_STOP
+        assert admin.calls == actions.calls == []
+        forced = manager.schedule(
+            paris("2026-12-11 07:30"), github=github(admin, actions), force=True
+        )
+        assert forced.status == "scheduled"
+        assert len(actions.dispatches) == 1
+
+    def test_a_waiting_fire_run_blocks_the_dispatch_and_the_timer(
+        self, make_manager: ManagerFactory
+    ) -> None:
+        manager = make_manager()
+        admin, actions = RecordingRunner(), ActionsRunner(waiting=[4242])
+        result = manager.schedule(paris("2026-12-11 07:05"), github=github(admin, actions))
+        assert result.status == "fire_pending"
+        assert result.exit_code == EXIT_STOP
+        assert result.to_dict()["pending_runs"] == [4242]
+        assert admin.calls == []
+        assert actions.dispatches == []
+        assert today_slot(manager).dispatched_at is None
+
+    def test_listing_failure_never_dispatches(self, make_manager: ManagerFactory) -> None:
+        manager = make_manager()
+        admin = RecordingRunner()
+        actions = ActionsRunner(error=GhError("gh api: HTTP 403", status=403))
+        result = manager.schedule(paris("2026-12-11 07:05"), github=github(admin, actions))
+        assert result.status == "error"
+        assert admin.calls == []
+
+    def test_skips_past_days_whose_slot_never_fired(self, make_manager: ManagerFactory) -> None:
+        manager = make_manager()
+        manager.scheduler.plan(paris("2026-12-09 07:00"))
+        manager.scheduler.plan(paris("2026-12-10 07:00"))
+        manager.scheduler.update(
+            date(2026, 12, 10), paris("2026-12-10 12:00"), note="no_trigger_token"
+        )
+        result = manager.schedule(paris("2026-12-11 07:05"), dry_run=True)
+        assert result.to_dict()["skipped_missed_slots"] == ["2026-12-09", "2026-12-10"]
+        reasons = {}
+        for day in ("2026-12-09", "2026-12-10"):
+            slot = manager.scheduler.get(date.fromisoformat(day))
+            assert slot is not None
+            assert slot.status == "skipped"
+            reasons[day] = slot.note
+        assert reasons == {
+            "2026-12-09": "slot_passed_without_fire",
+            "2026-12-10": "no_trigger_token",
+        }
+        today = manager.scheduler.get(TODAY)
+        assert today is not None
+        assert today.status == "planned"
+
+
+TOMORROW = date(2026, 12, 12)
+
+
+def tomorrow_slot(manager: ExecutionManager) -> Slot:
+    slot = manager.scheduler.get(TOMORROW)
+    assert slot is not None
+    return slot
+
+
+class TestChain:
+    NOW = "2026-12-11 14:10"
+
+    def test_draws_tomorrow_sets_the_timer_and_dispatches_it(
+        self, make_manager: ManagerFactory
+    ) -> None:
+        manager = make_manager()
+        admin, actions = RecordingRunner(), ActionsRunner()
+        now = paris(self.NOW)
+        result = manager.chain(now, github=github(admin, actions))
+        payload = result.to_dict()
+        slot = tomorrow_slot(manager)
+        expected = math.ceil((slot.at(PARIS) - now).total_seconds() / 60)
+        assert result.status == "scheduled"
+        assert result.exit_code == EXIT_OK
+        assert payload["date"] == "2026-12-12"
+        assert payload["delay_minutes"] == expected
+        assert 17 * 60 + 50 <= expected <= 27 * 60 + 50  # 08:00-18:00 tomorrow seen from 14:10
+        assert admin.calls[0][-1] == f"wait_timer={expected}"
+        assert actions.dispatches == [
+            ["workflow", "run", "fire.yml", "--repo", FACTORY_REPO, "-f", "date=2026-12-12"]
+        ]
+        assert slot.dispatched_at is not None
+        assert slot.wait_timer_minutes == expected
+        assert slot.status == "planned"
+        assert manager.scheduler.get(TODAY) is None or today_slot(manager).dispatched_at is None
+
+    def test_is_idempotent(self, make_manager: ManagerFactory) -> None:
+        manager = make_manager()
+        manager.chain(paris(self.NOW), github=github(RecordingRunner()))
+        admin, actions = RecordingRunner(), ActionsRunner()
+        again = manager.chain(paris("2026-12-11 14:40"), github=github(admin, actions))
+        assert again.status == "already_dispatched"
+        assert again.exit_code == EXIT_STOP
+        assert admin.calls == actions.calls == []
+
+    def test_keeps_a_slot_drawn_earlier_by_record(self, make_manager: ManagerFactory) -> None:
+        manager = make_manager()
+        drawn = manager.scheduler.plan(paris(self.NOW), TOMORROW).slot
+        manager.chain(paris(self.NOW), github=github(RecordingRunner()))
+        assert tomorrow_slot(manager).start == drawn.start
+
+    def test_works_when_nothing_was_fired_today(self, make_manager: ManagerFactory) -> None:
+        manager = make_manager()
+        manager.scheduler.update(TODAY, paris(self.NOW), status="skipped", note="no_task")
+        result = manager.chain(paris(self.NOW), github=github(RecordingRunner()))
+        assert result.status == "scheduled"
+
+    def test_waiting_run_means_no_dispatch_and_an_untouched_timer(
+        self, make_manager: ManagerFactory
+    ) -> None:
+        manager = make_manager()
+        admin, actions = RecordingRunner(), ActionsRunner(waiting=[7])
+        result = manager.chain(paris(self.NOW), github=github(admin, actions))
+        assert result.status == "fire_pending"
+        assert admin.calls == []
+        assert actions.dispatches == []
+        assert tomorrow_slot(manager).dispatched_at is None
+
+    def test_without_admin_token_nothing_is_dispatched(self, make_manager: ManagerFactory) -> None:
+        manager = make_manager()
+        actions = ActionsRunner()
+        result = manager.chain(paris(self.NOW), github=github(None, actions))
+        assert result.status == "no_admin_token"
+        assert result.exit_code == EXIT_STOP
+        assert actions.calls == []  # a dispatch without a timer would start tomorrow's job today
+        assert tomorrow_slot(manager).dispatched_at is None
+
+    def test_kill_switch_chains_nothing(
+        self, make_manager: ManagerFactory, factory_root: FactoryPaths
+    ) -> None:
+        manager = make_manager(make_settings(enabled=False))
+        admin = RecordingRunner()
+        result = manager.chain(paris(self.NOW), github=github(admin))
+        assert result.status == "disabled"
+        assert admin.calls == []
+        assert not factory_root.schedule_file.exists()
+
+    def test_github_failure_is_recorded_and_not_dispatched(
+        self, make_manager: ManagerFactory
+    ) -> None:
+        manager = make_manager()
+        admin = RecordingRunner(error=GhError("gh api: HTTP 403", status=403))
+        actions = ActionsRunner()
+        result = manager.chain(paris(self.NOW), github=github(admin, actions))
+        assert result.status == "error"
+        assert result.exit_code == EXIT_ERROR
+        assert actions.dispatches == []
+        assert "403" in (tomorrow_slot(manager).error or "")
+        assert tomorrow_slot(manager).dispatched_at is None
+
+    def test_dry_run_calls_nothing(self, make_manager: ManagerFactory) -> None:
+        manager = make_manager()
+        result = manager.chain(paris(self.NOW), dry_run=True)
+        assert result.status == "dry_run"
+        assert "expected_start" in result.to_dict()
+        assert tomorrow_slot(manager).dispatched_at is None
+
+    def test_a_chained_day_is_not_redispatched_by_the_safety_net(
+        self, make_manager: ManagerFactory
+    ) -> None:
+        manager = make_manager()
+        manager.chain(paris(self.NOW), github=github(RecordingRunner()))
+        admin, actions = RecordingRunner(), ActionsRunner()
+        result = manager.schedule(paris("2026-12-12 02:17"), github=github(admin, actions))
+        assert result.status == "already_dispatched"
+        assert admin.calls == actions.calls == []
+
+    def test_the_safety_net_restarts_a_broken_chain(self, make_manager: ManagerFactory) -> None:
+        manager = make_manager()
+        manager.scheduler.update(TODAY, paris(self.NOW), status="done")  # yesterday's run was fine
+        admin, actions = RecordingRunner(), ActionsRunner()
+        result = manager.schedule(paris("2026-12-12 02:17"), github=github(admin, actions))
+        assert result.status == "scheduled"  # nothing was chained for 12/12
+        assert actions.dispatches[0][-1] == "date=2026-12-12"
 
 
 class TestFire:
@@ -643,6 +833,20 @@ class TestFire:
         assert slot.status == "planned"
         assert slot.fired_at is None
         assert not factory_root.brief_file.exists()
+
+    def test_missing_trigger_token_leaves_a_reason_and_the_day_ends_skipped(
+        self, make_manager: ManagerFactory
+    ) -> None:
+        manager = make_manager()
+        now = slot_time(manager)
+        routine = routine_from_env({})
+        result = manager.fire(now, TODAY, routine=routine)
+        assert result.status == "dry_run"
+        slot = today_slot(manager)
+        assert (slot.status, slot.note) == ("planned", "no_trigger_token")
+        manager.schedule(paris("2026-12-12 02:17"), dry_run=True)
+        closed = today_slot(manager)
+        assert (closed.status, closed.note) == ("skipped", "no_trigger_token")
 
     def test_stale_dispatch_is_ignored(self, make_manager: ManagerFactory) -> None:
         manager = make_manager()

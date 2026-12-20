@@ -1,8 +1,9 @@
 """Start the daily Claude Code cloud session at the drawn slot, without an idle runner.
 
-1. ``plan.yml`` runs once a day before the window. :func:`schedule_next` sets the wait timer of
-   the ``factory-slot`` GitHub environment to the minutes left before the slot (admin token),
-   then dispatches ``fire.yml`` (``GITHUB_TOKEN``).
+1. :func:`schedule_next` sets the wait timer of the ``factory-slot`` GitHub environment to the
+   minutes left before the slot (admin token), then dispatches ``fire.yml`` (``GITHUB_TOKEN``).
+   It is called by ``chain`` (last step of ``fire.yml``, for tomorrow) and, as a safety net, by
+   ``plan.yml`` (for today, only if the chain did not).
 2. ``fire.yml``'s job targets that environment, so GitHub holds it until the timer expires;
    a job waiting on an environment does not occupy a runner.
 3. When it starts, the job applies the guards, claims the run and calls
@@ -27,11 +28,14 @@ from typing import Any, Protocol
 
 from orchestrator.config import Settings
 from orchestrator.gh import MAX_WAIT_TIMER_MINUTES, GhClient, GhError, subprocess_runner
-from orchestrator.randomizer import Slot
+from orchestrator.randomizer import REASON_NO_TRIGGER, Slot
 
 ROUTINE_FIRE_URL = "https://api.anthropic.com/v1/claude_code/routines/{routine_id}/fire"
 ANTHROPIC_BETA = "experimental-cc-routine-2026-04-01"
 ANTHROPIC_VERSION = "2023-06-01"
+
+#: Workflow run statuses of a fire job that has not started (``waiting`` = environment gate).
+PENDING_RUN_STATUSES = ("waiting", "queued", "pending")
 
 ROUTINE_ENV = "FACTORY_ROUTINE_ID"
 TOKEN_ENV = "FACTORY_TRIGGER_TOKEN"  # noqa: S105 - environment variable name, not a secret
@@ -78,6 +82,9 @@ class DryRunTrigger:
 
     reason: str = "dry run"
     name: str = "dry_run"
+    #: Set when the dry run is forced by a missing secret (never for an explicit ``--dry-run``):
+    #: ``fire`` leaves it on the slot so the day ends ``skipped`` with that reason.
+    code: str | None = None
 
     def fire(self, text: str) -> TriggerReceipt:
         return TriggerReceipt(self.name, fired=False, detail=f"{self.reason}; text: {text}")
@@ -155,7 +162,10 @@ def routine_from_env(env: Mapping[str, str] | None = None) -> RoutineTrigger:
     routine_id = source.get(ROUTINE_ENV, "").strip()
     token = source.get(TOKEN_ENV, "").strip()
     if not routine_id or not token:
-        return DryRunTrigger(reason=f"dry run: {ROUTINE_ENV} or {TOKEN_ENV} is not configured")
+        return DryRunTrigger(
+            reason=f"dry run: {ROUTINE_ENV} or {TOKEN_ENV} is not configured",
+            code=REASON_NO_TRIGGER,
+        )
     return CloudTaskTrigger(routine_id=routine_id, token=token)
 
 
@@ -193,19 +203,32 @@ class GitHubScheduler:
     def dispatch(self, day: date) -> None:
         self.actions.dispatch_workflow(self.repo, self.workflow, {"date": day.isoformat()})
 
+    def pending_fire_runs(self) -> list[dict[str, Any]]:
+        """Fire runs that were dispatched and have not started yet (waiting, queued, pending).
+
+        The run that is calling is ``in_progress`` and never counted. Used to keep a single
+        pending fire job: the wait timer belongs to the environment, not to a run.
+        """
+        return self.actions.workflow_runs(self.repo, self.workflow, PENDING_RUN_STATUSES)
+
+
+def admin_gh_from_env(env: Mapping[str, str] | None = None) -> GhClient | None:
+    """``gh`` client authenticated with ``FACTORY_ADMIN_TOKEN``, or ``None`` when it is not set."""
+    source = os.environ if env is None else env
+    admin_token = source.get(ADMIN_TOKEN_ENV, "").strip()
+    return GhClient(subprocess_runner(token=admin_token)) if admin_token else None
+
 
 def github_scheduler_from_env(
     settings: Settings, env: Mapping[str, str] | None = None
 ) -> GitHubScheduler:
     """Admin client from ``FACTORY_ADMIN_TOKEN``; dispatch client from the ambient ``gh`` auth."""
-    source = os.environ if env is None else env
-    admin_token = source.get(ADMIN_TOKEN_ENV, "").strip()
     return GitHubScheduler(
         repo=settings.github.factory_repo,
         environment=settings.trigger.environment,
         workflow=settings.trigger.fire_workflow,
         actions=GhClient(),
-        admin=GhClient(subprocess_runner(token=admin_token)) if admin_token else None,
+        admin=admin_gh_from_env(env),
     )
 
 

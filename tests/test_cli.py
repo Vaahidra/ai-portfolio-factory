@@ -90,6 +90,41 @@ def test_schedule_dry_run_reports_the_delay(
     assert result["expected_start"].startswith(f"2026-12-11T{result['time']}")
 
 
+def test_chain_dry_run_reports_tomorrow(
+    offline_root: FactoryPaths, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = str(offline_root.root)
+    code, result = run(capsys, "--root", root, "--now", "2026-12-11T14:10", "chain", "--dry-run")
+    assert code == 0
+    assert result["status"] == "dry_run"
+    assert result["date"] == "2026-12-12"
+    assert result["delay_minutes"] >= 17 * 60 + 50
+    assert result["dispatched_at"] is None
+
+
+def test_chain_without_admin_token_dispatches_nothing(
+    offline_root: FactoryPaths,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("FACTORY_ADMIN_TOKEN", raising=False)
+    root = str(offline_root.root)
+    code, result = run(capsys, "--root", root, "--now", "2026-12-11T14:10", "chain")
+    assert code == 3
+    assert result["status"] == "no_admin_token"
+
+
+def test_clean_prs_without_admin_token_touches_nothing(
+    offline_root: FactoryPaths,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("FACTORY_ADMIN_TOKEN", raising=False)
+    code, result = run(capsys, "--root", str(offline_root.root), "clean-prs")
+    assert code == 3
+    assert result["status"] == "no_admin_token"
+
+
 def test_fire_without_secrets_is_a_dry_run(
     offline_root: FactoryPaths,
     capsys: pytest.CaptureFixture[str],
@@ -217,6 +252,18 @@ def test_module_entry_point() -> None:
         check=False,
     )
     assert completed.returncode == 0
-    commands = ("plan", "next", "record", "watch", "status", "schedule", "fire", "sync", "lint-pr")
+    commands = (
+        "plan",
+        "next",
+        "record",
+        "watch",
+        "status",
+        "schedule",
+        "chain",
+        "clean-prs",
+        "fire",
+        "sync",
+        "lint-pr",
+    )
     for command in commands:
         assert command in completed.stdout

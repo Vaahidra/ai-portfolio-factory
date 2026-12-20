@@ -29,6 +29,7 @@ from orchestrator.storage import StateError
 from orchestrator.trigger import (
     DryRunTrigger,
     TriggerError,
+    admin_gh_from_env,
     github_scheduler_from_env,
     routine_from_env,
 )
@@ -88,10 +89,30 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("status", help="schedule, lock, budget and recent runs")
 
     schedule = sub.add_parser(
-        "schedule", help="plan workflow: set the environment wait timer, dispatch fire.yml"
+        "schedule",
+        help="plan workflow (safety net): dispatch today's fire.yml unless it already is",
     )
     schedule.add_argument(
         "--dry-run", action="store_true", help="compute the delay, call nothing on GitHub"
+    )
+    schedule.add_argument(
+        "--force",
+        action="store_true",
+        help="dispatch even if today is already dispatched or a fire run is pending",
+    )
+
+    chain = sub.add_parser(
+        "chain", help="end of fire.yml: draw tomorrow's slot, set the timer, dispatch tomorrow"
+    )
+    chain.add_argument(
+        "--dry-run", action="store_true", help="compute the delay, call nothing on GitHub"
+    )
+
+    clean = sub.add_parser(
+        "clean-prs", help="remove the platform footer from open factory/ pull requests"
+    )
+    clean.add_argument(
+        "--dry-run", action="store_true", help="list what would be edited, edit nothing"
     )
 
     fire = sub.add_parser("fire", help="fire workflow: guards, then start the cloud session")
@@ -171,7 +192,12 @@ def _run(args: argparse.Namespace) -> int:
         outcome = manager.status(now)
     elif args.command == "schedule":
         github = None if args.dry_run else github_scheduler_from_env(manager.settings)
-        outcome = manager.schedule(now, github=github, dry_run=args.dry_run)
+        outcome = manager.schedule(now, github=github, dry_run=args.dry_run, force=args.force)
+    elif args.command == "chain":
+        github = None if args.dry_run else github_scheduler_from_env(manager.settings)
+        outcome = manager.chain(now, github=github, dry_run=args.dry_run)
+    elif args.command == "clean-prs":
+        outcome = manager.clean_prs(admin=admin_gh_from_env(), dry_run=args.dry_run)
     elif args.command == "fire":
         routine = DryRunTrigger("dry run requested") if args.dry_run else routine_from_env()
         branch = manager.settings.github.state_branch

@@ -21,12 +21,13 @@ from orchestrator.trigger import (
     DryRunTrigger,
     GitHubScheduler,
     TriggerError,
+    admin_gh_from_env,
     github_scheduler_from_env,
     routine_from_env,
     routine_text,
     schedule_next,
 )
-from tests.conftest import RecordingRunner, make_settings
+from tests.conftest import ActionsRunner, RecordingRunner, make_settings
 
 ROUTINE_ID = "trig_01ABCdef-23"
 TOKEN = "token-for-tests-only"
@@ -162,6 +163,12 @@ class TestRoutineFromEnv:
         assert "not configured" in receipt.detail
         assert TOKEN not in receipt.detail
 
+    def test_missing_secret_dry_run_carries_the_skip_reason(self) -> None:
+        backend = routine_from_env({})
+        assert isinstance(backend, DryRunTrigger)
+        assert backend.code == "no_trigger_token"
+        assert DryRunTrigger("dry run requested").code is None  # explicit --dry-run: no reason
+
     def test_cloud_trigger_with_both_secrets(self) -> None:
         backend = routine_from_env(
             {"FACTORY_ROUTINE_ID": f" {ROUTINE_ID} ", "FACTORY_TRIGGER_TOKEN": TOKEN}
@@ -251,6 +258,22 @@ class TestScheduleNext:
         with pytest.raises(GhError, match="403"):
             schedule_next(SLOT, delay_minutes=60, scheduler=self.scheduler(admin, actions))
         assert actions.calls == []
+
+    def test_pending_fire_runs_lists_waiting_queued_and_pending(self) -> None:
+        log: list[list[str]] = []
+        actions = ActionsRunner(log, waiting=[11, 12])
+        scheduler = self.scheduler(None, actions)
+        assert [run["id"] for run in scheduler.pending_fire_runs()] == [11, 12]
+        assert [call[1].split("status=")[1].split("&")[0] for call in log] == [
+            "waiting",
+            "queued",
+            "pending",
+        ]
+
+    def test_admin_client_only_with_a_token(self) -> None:
+        assert admin_gh_from_env({}) is None
+        assert admin_gh_from_env({"FACTORY_ADMIN_TOKEN": "  "}) is None
+        assert admin_gh_from_env({"FACTORY_ADMIN_TOKEN": TOKEN}) is not None
 
     def test_scheduler_from_env(self) -> None:
         settings = make_settings()

@@ -26,12 +26,43 @@ def run_scripts(data: dict[str, Any]) -> str:
     )
 
 
-def test_plan_runs_once_a_day_before_the_window() -> None:
+def test_plan_is_a_daily_safety_net_at_an_odd_early_minute() -> None:
     plan = load("plan.yml")
-    assert plan["on"]["schedule"] == [{"cron": "5 5 * * *"}]
+    assert plan["on"]["schedule"] == [{"cron": "17 1 * * *"}]
     assert "workflow_dispatch" in plan["on"]
     assert plan["permissions"] == {"contents": "write", "actions": "write"}
-    assert "orchestrator schedule" in run_scripts(plan)
+    scripts = run_scripts(plan)
+    assert "orchestrator schedule" in scripts
+    assert "orchestrator clean-prs" in scripts
+    assert "orchestrator chain" not in scripts
+
+
+def test_fire_chains_tomorrow_after_firing_and_before_the_push() -> None:
+    fire = load("fire.yml")
+    steps = fire["jobs"]["fire"]["steps"]
+    names = [str(step.get("name", "")) for step in steps]
+    chain = next(i for i, name in enumerate(names) if name.startswith("Chain tomorrow"))
+    fired = next(i for i, name in enumerate(names) if "fire the routine" in name)
+    pushed = next(i for i, name in enumerate(names) if name == "Push factory state")
+    clean = next(i for i, name in enumerate(names) if "footer" in name)
+    assert clean < fired < chain < pushed
+    # the chain also runs when nothing was fired (or the fire failed), unless cancelled
+    assert "!cancelled()" in steps[chain]["if"]
+    assert "orchestrator chain" in steps[chain]["run"]
+    assert steps[chain]["env"]["FACTORY_ADMIN_TOKEN"] == "${{ secrets.FACTORY_ADMIN_TOKEN }}"
+    assert steps[clean]["continue-on-error"] is True
+
+
+@pytest.mark.parametrize("name", ["plan.yml", "fire.yml"])
+def test_footer_cleanup_never_blocks_the_workflow(name: str) -> None:
+    step = next(
+        step
+        for job in load(name)["jobs"].values()
+        for step in job["steps"]
+        if "footer" in step.get("name", "")
+    )
+    assert step["continue-on-error"] is True
+    assert "orchestrator clean-prs" in step["run"]
 
 
 def test_no_workflow_polls() -> None:
@@ -51,7 +82,7 @@ def test_fire_waits_on_the_environment_without_a_runner() -> None:
     assert job["environment"] == "factory-slot"
     assert job["concurrency"] == {"group": "factory", "cancel-in-progress": False}
     assert job["timeout-minutes"] == 5
-    assert fire["permissions"] == {"contents": "write"}
+    assert fire["permissions"] == {"contents": "write", "actions": "write"}
     assert 'fire --date "${RUN_DATE}" --sync' in run_scripts(fire)
 
 

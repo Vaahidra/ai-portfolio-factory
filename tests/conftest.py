@@ -106,6 +106,34 @@ class RecordingRunner:
         return ""
 
 
+class ActionsRunner(RecordingRunner):
+    """Recording runner for the Actions client: lists fire runs (none unless ``waiting``)."""
+
+    def __init__(
+        self,
+        log: list[list[str]] | None = None,
+        *,
+        error: GhError | None = None,
+        waiting: Sequence[int] = (),
+    ) -> None:
+        super().__init__(log, error=error)
+        self.runs_by_status: dict[str, list[dict[str, Any]]] = {
+            "waiting": [{"id": run_id, "status": "waiting"} for run_id in waiting]
+        }
+
+    def __call__(self, args: Sequence[str]) -> str:
+        super().__call__(args)
+        argv = list(args)
+        if argv[0] == "api" and "/actions/workflows/" in argv[1]:
+            status = argv[1].split("status=")[1].split("&")[0]
+            return json.dumps({"workflow_runs": self.runs_by_status.get(status, [])})
+        return ""
+
+    @property
+    def dispatches(self) -> list[list[str]]:
+        return [call for call in self.calls if call[:2] == ["workflow", "run"]]
+
+
 @pytest.fixture
 def fake_gh() -> FakeGh:
     return FakeGh()

@@ -1,24 +1,32 @@
 name: plan
 
-# Daily planner (no LLM runs here). Once a day, before the 08:00-18:00 Europe/Paris window,
-# this workflow draws today's random slot, sets the wait timer of the `factory-slot`
-# environment to the minutes left before that slot, and dispatches fire.yml. The fire job then
-# waits on the environment until the slot, which does not occupy a runner. No polling.
+# Daily SAFETY NET (no LLM runs here). The daily cycle is chained: the last step of fire.yml draws
+# tomorrow's slot, sets the wait timer of the `factory-slot` environment and dispatches
+# tomorrow's fire.yml, so it does not depend on the punctuality of a cron (GitHub delayed this
+# schedule by 5 to 18 hours in production). This workflow only restarts the chain when it broke:
+# `orchestrator schedule` dispatches today's fire.yml only if today has no `dispatched_at` and no
+# fire run is pending, and does nothing otherwise. It also cleans the footer of factory PRs.
 #
-# Secret:    FACTORY_ADMIN_TOKEN = fine-grained PAT, this repository only, "Administration:
-#            write" (needed to set the wait timer). Without it, settings.yaml `trigger.fallback`
-#            decides: dispatch now (no random time that day) or skip the day.
+# Secret:    FACTORY_ADMIN_TOKEN = fine-grained PAT (see README, Setup): "Administration: write"
+#            on this repository (wait timer), "Pull requests: write" on the 6 project repositories
+#            (clean-prs). Without it, settings.yaml `trigger.fallback` decides: dispatch now (no
+#            random time that day) or skip the day, and pull requests are left as they are.
 # Variable:  FACTORY_ENABLED=false stops the factory without a commit (kill switch).
 
 on:
   schedule:
-    # 05:05 UTC = 06:05 Paris in winter, 07:05 in summer: always before the window opens.
-    # A late start still works: the slot is drawn in the rest of the window, or caught up.
-    - cron: "5 5 * * *"
+    # 01:17 UTC = 02:17 Paris in winter, 03:17 in summer: an odd minute (scheduled runs are
+    # delayed most at the top of the hour), well before the window opens. A late start still
+    # works: the slot is drawn in the rest of the window, or caught up.
+    - cron: "17 1 * * *"
   workflow_dispatch:
     inputs:
       dry_run:
         description: "Compute the delay only: no wait timer, no dispatch"
+        type: boolean
+        default: false
+      force:
+        description: "Dispatch today even if it is already dispatched (manual restart)"
         type: boolean
         default: false
 
@@ -59,13 +67,21 @@ jobs:
         continue-on-error: true
         run: uv run --no-sync python -m orchestrator watch --max-age-hours 12
 
-      - name: Set the wait timer and dispatch fire.yml
+      - name: Clean the footer of factory pull requests
+        continue-on-error: true
+        env:
+          FACTORY_ADMIN_TOKEN: ${{ secrets.FACTORY_ADMIN_TOKEN }}
+        run: uv run --no-sync python -m orchestrator clean-prs
+
+      - name: Dispatch today's fire.yml if the chain did not (safety net)
         env:
           FACTORY_ADMIN_TOKEN: ${{ secrets.FACTORY_ADMIN_TOKEN }}
           DRY_RUN: ${{ inputs.dry_run }}
+          FORCE: ${{ inputs.force }}
         run: |
           args=()
           if [ "${DRY_RUN:-false}" = "true" ]; then args+=(--dry-run); fi
+          if [ "${FORCE:-false}" = "true" ]; then args+=(--force); fi
           if [ -z "${FACTORY_ADMIN_TOKEN}" ] && [ "${DRY_RUN:-false}" != "true" ]; then
             echo "::warning title=No wait timer::FACTORY_ADMIN_TOKEN is not set, the run cannot wait for the random slot (see README, Setup)."
           fi

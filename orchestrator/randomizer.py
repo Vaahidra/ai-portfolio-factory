@@ -34,6 +34,12 @@ SlotStatus = Literal["planned", "running", "done", "skipped", "failed"]
 SLOT_STATUSES: tuple[SlotStatus, ...] = ("planned", "running", "done", "skipped", "failed")
 TERMINAL_STATUSES = frozenset({"done", "skipped", "failed"})
 
+#: Why a past day ended ``skipped``. ``fire`` leaves ``no_trigger_token`` on the slot when the
+#: routine id or token is missing; any other past slot that never started gets the generic one.
+REASON_NO_TRIGGER = "no_trigger_token"
+REASON_MISSED = "slot_passed_without_fire"
+SKIP_REASONS = frozenset({REASON_NO_TRIGGER, REASON_MISSED})
+
 #: Redraws before falling back to an explicit draw among the allowed minutes.
 MAX_REDRAWS = 1000
 
@@ -356,6 +362,26 @@ class DailyScheduler:
                     status="failed",
                     updated_at=utc_iso(local_now),
                     note="closed automatically: the run was never recorded",
+                )
+                closed.append(key)
+        if closed:
+            self.save(slots)
+        return sorted(closed)
+
+    def close_missed_slots(self, now: datetime) -> list[str]:
+        """Mark past slots still ``planned`` (nothing was ever fired) as ``skipped`` with a reason.
+
+        The reason is the one ``fire`` left on the slot (``no_trigger_token``), otherwise
+        ``slot_passed_without_fire``; an ``error`` already on the slot is kept. Returns the dates.
+        """
+        local_now = self._local(now)
+        slots = self.load()
+        closed: list[str] = []
+        for key, slot in slots.items():
+            if slot.day < local_now.date() and slot.status == "planned":
+                reason = slot.note if slot.note in SKIP_REASONS else REASON_MISSED
+                slots[key] = replace(
+                    slot, status="skipped", updated_at=utc_iso(local_now), note=reason
                 )
                 closed.append(key)
         if closed:

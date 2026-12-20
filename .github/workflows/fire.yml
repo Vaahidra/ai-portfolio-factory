@@ -1,8 +1,13 @@
 name: fire
 
-# Starts today's Claude Code cloud session (no LLM runs on this runner). plan.yml dispatches
-# this workflow once a day, right after setting the wait timer of the `factory-slot`
-# environment: GitHub holds the job until the slot without occupying a runner.
+# Starts today's Claude Code cloud session (no LLM runs on this runner). The previous run of this
+# workflow (its `chain` step) or, as a safety net, plan.yml dispatches it right after setting the
+# wait timer of the `factory-slot` environment: GitHub holds the job until the slot without
+# occupying a runner.
+#
+# Last step, `chain`: draws TOMORROW's slot, sets the wait timer and dispatches tomorrow's fire.yml
+# (idempotent through `dispatched_at` in the state, and only if no fire run is already waiting).
+# It runs even when nothing was fired today, as long as the factory is enabled.
 #
 # The job applies the guards (kill switch, run already started or done today, daily limit,
 # mode and budget), reserves the run, then fires the routine whose stored prompt is
@@ -10,6 +15,8 @@ name: fire
 #
 # Secret:    FACTORY_TRIGGER_TOKEN = API trigger token of the routine (claude.ai/code/routines).
 #            Best stored as an environment secret of `factory-slot`: only this job can read it.
+# Secret:    FACTORY_ADMIN_TOKEN = fine-grained PAT (see README, Setup), used by `chain` (wait
+#            timer) and `clean-prs` (pull request footer).
 # Variable:  FACTORY_ROUTINE_ID = the routine id (a secret of the same name also works).
 # Without the token or the id, the job is a dry run that fires nothing and changes nothing.
 
@@ -23,6 +30,7 @@ on:
 
 permissions:
   contents: write # `sync push` writes to the `state` branch only and refuses main
+  actions: write # `chain` dispatches tomorrow's fire.yml and lists the pending fire runs
 
 jobs:
   fire:
@@ -54,6 +62,12 @@ jobs:
         id: pull
         run: uv run --no-sync python -m orchestrator sync pull
 
+      - name: Clean the footer of factory pull requests
+        continue-on-error: true
+        env:
+          FACTORY_ADMIN_TOKEN: ${{ secrets.FACTORY_ADMIN_TOKEN }}
+        run: uv run --no-sync python -m orchestrator clean-prs
+
       - name: Check the guards and fire the routine
         env:
           FACTORY_ROUTINE_ID: ${{ vars.FACTORY_ROUTINE_ID || secrets.FACTORY_ROUTINE_ID }}
@@ -66,6 +80,22 @@ jobs:
           uv run --no-sync python -m orchestrator fire --date "${RUN_DATE}" --sync || code=$?
           if [ "${code}" -eq 3 ]; then
             echo "Nothing to fire today (see the JSON above)."
+            exit 0
+          fi
+          exit "${code}"
+
+      - name: Chain tomorrow (draw the slot, set the wait timer, dispatch fire.yml)
+        if: ${{ !cancelled() && steps.pull.outcome == 'success' }}
+        env:
+          FACTORY_ADMIN_TOKEN: ${{ secrets.FACTORY_ADMIN_TOKEN }}
+        run: |
+          if [ -z "${FACTORY_ADMIN_TOKEN}" ]; then
+            echo "::warning title=Chain not started::FACTORY_ADMIN_TOKEN is not set: tomorrow is left to the plan.yml safety net (see README, Setup)."
+          fi
+          code=0
+          uv run --no-sync python -m orchestrator chain || code=$?
+          if [ "${code}" -eq 3 ]; then
+            echo "Nothing to chain (see the JSON above)."
             exit 0
           fi
           exit "${code}"

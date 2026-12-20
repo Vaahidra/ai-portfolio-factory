@@ -29,6 +29,7 @@ _INPUT_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]{0,63}$")
 #: Executes ``gh <args>`` and returns stdout; raises :class:`GhError` on failure.
 Runner = Callable[[Sequence[str]], str]
 
+_RUN_STATUS = re.compile(r"^[a-z_]{3,32}$")
 _HTTP_STATUS = re.compile(r"HTTP (\d{3})")
 
 
@@ -157,6 +158,46 @@ class GhClient:
                 raise ValueError(f"invalid workflow input: {key!r}")
             args += ["-f", f"{key}={value}"]
         self._run(args)
+
+    def workflow_runs(
+        self, repo: str, workflow: str, statuses: Sequence[str]
+    ) -> list[dict[str, Any]]:
+        """Runs of ``workflow`` currently in one of ``statuses`` (``queued``, ``waiting``...).
+
+        One request per status (the API filters on a single value); needs ``actions: read``.
+        """
+        validate_repo(repo)
+        if not WORKFLOW_PATTERN.fullmatch(workflow):
+            raise ValueError(f"invalid workflow file: {workflow!r}")
+        runs: list[dict[str, Any]] = []
+        for status in statuses:
+            if not _RUN_STATUS.fullmatch(status):
+                raise ValueError(f"invalid run status: {status!r}")
+            payload = self.api(
+                f"repos/{repo}/actions/workflows/{workflow}/runs?status={status}&per_page=30"
+            )
+            items = payload.get("workflow_runs") if isinstance(payload, dict) else None
+            if not isinstance(items, list):
+                raise GhError(f"gh api repos/{repo}/actions/workflows/{workflow}/runs: bad payload")
+            runs += [item for item in items if isinstance(item, dict)]
+        return runs
+
+    def open_pull_requests(self, repo: str) -> list[dict[str, Any]]:
+        """Open pull requests of ``repo`` (first 100), as returned by the REST API."""
+        validate_repo(repo)
+        payload = self.api(f"repos/{repo}/pulls?state=open&per_page=100")
+        if not isinstance(payload, list):
+            raise GhError(f"gh api repos/{repo}/pulls: expected a JSON array")
+        return [item for item in payload if isinstance(item, dict)]
+
+    def update_pull_request_body(self, repo: str, number: int, body: str) -> None:
+        """Replace the description of one pull request (REST PATCH, never touches anything else)."""
+        validate_repo(repo)
+        if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+            raise ValueError(f"invalid pull request number: {number!r}")
+        self._run(
+            ["api", "--method", "PATCH", f"repos/{repo}/pulls/{number}", "-f", f"body={body}"]
+        )
 
     def releases(self, repo: str, per_page: int = 3) -> list[dict[str, Any]]:
         """Latest releases of ``repo`` (newest first)."""

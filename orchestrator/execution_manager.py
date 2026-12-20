@@ -3,9 +3,11 @@
 Every decision here is deterministic Python. The only "intelligence" is the Claude Code session
 that later executes the brief.
 
-Daily flow: ``schedule`` (plan workflow) sets the wait timer and dispatches the fire workflow;
-``fire`` reserves today's run and starts the cloud session; the session's ``next`` claims the
-reserved run, writes the brief and works; ``record`` closes the run.
+Daily flow: ``fire`` reserves today's run and starts the cloud session; ``chain`` (last step of
+the fire workflow) draws tomorrow's slot, sets the wait timer and dispatches tomorrow's fire
+workflow; ``schedule`` (plan workflow, once a day) is only the safety net that restarts a broken
+chain; the session's ``next`` claims the reserved run, writes the brief and works; ``record``
+closes the run.
 """
 
 from __future__ import annotations
@@ -37,13 +39,14 @@ from orchestrator.config import (
     load_settings,
 )
 from orchestrator.gh import GhClient, GhError
+from orchestrator.pr_cleanup import clean_factory_prs
 from orchestrator.project_selector import (
     ProjectCandidate,
     RunRecord,
     ScoredProject,
     rank_projects,
 )
-from orchestrator.randomizer import TERMINAL_STATUSES, DailyScheduler, Slot
+from orchestrator.randomizer import TERMINAL_STATUSES, DailyScheduler, PlanDecision, Slot
 from orchestrator.state_sync import SyncError
 from orchestrator.storage import (
     parse_iso,
@@ -703,22 +706,39 @@ class ExecutionManager:
         *,
         github: GitHubScheduler | None = None,
         dry_run: bool = False,
+        force: bool = False,
     ) -> CommandResult:
-        """Plan workflow (once a day): draw today's slot, set the wait timer, dispatch fire.yml.
+        """Safety net (plan workflow, once a day): dispatch today's fire if the chain did not.
 
-        The delay is the whole minutes left before the slot, or 0 when the slot has already
-        passed (late or catch-up planning). ``github`` is required unless ``dry_run``.
+        Normally ``chain`` (end of the previous ``fire.yml``) already dispatched today, so this
+        does nothing. It dispatches only when today has no ``dispatched_at`` and no fire run is
+        pending on GitHub; ``force`` skips both checks (manual restart). The delay is the whole
+        minutes left before the slot, or 0 when it has passed. ``github`` is required unless
+        ``dry_run``.
         """
         stop = self._check_enabled()
         if stop is not None:
             return stop
         closed = self.scheduler.close_stale_runs(now)
+        missed = self.scheduler.close_missed_slots(now)
         decision = self.scheduler.plan(now)
         slot = decision.slot
-        info: dict[str, Any] = {**decision.to_dict(self.tz), "closed_stale_runs": closed}
+        info: dict[str, Any] = {
+            **decision.to_dict(self.tz),
+            "closed_stale_runs": closed,
+            "skipped_missed_slots": missed,
+        }
         if slot.status != "planned":
             return CommandResult(decision.reason, info, EXIT_STOP)
-        info["redispatch"] = slot.dispatched_at is not None
+        if slot.dispatched_at is not None and not force:
+            return CommandResult(
+                "already_dispatched",
+                {
+                    **info,
+                    "message": "today's fire.yml is already dispatched (chain or earlier plan)",
+                },
+                EXIT_STOP,
+            )
         expected = self._local(now) + timedelta(minutes=decision.delay_minutes)
         if dry_run:
             return CommandResult(
@@ -731,7 +751,100 @@ class ExecutionManager:
             )
         if github is None:
             raise UsageError("schedule needs a GitHub scheduler unless dry_run is set")
+        return self._arrange(now, decision, info, expected, github, check_pending=not force)
+
+    def chain(
+        self,
+        now: datetime,
+        *,
+        github: GitHubScheduler | None = None,
+        dry_run: bool = False,
+    ) -> CommandResult:
+        """End of ``fire.yml``: draw tomorrow's slot, set the wait timer, dispatch tomorrow's fire.
+
+        This is what keeps the daily cycle independent of the punctuality of a cron. Idempotent:
+        a day that already has ``dispatched_at`` is left alone. Without the admin token nothing
+        is dispatched (a dispatch without a timer would start tomorrow's job today and loop):
+        the daily safety net of ``plan.yml`` takes over.
+        """
+        stop = self._check_enabled()
+        if stop is not None:
+            return stop
+        closed = self.scheduler.close_stale_runs(now)
+        missed = self.scheduler.close_missed_slots(now)
+        tomorrow = self._local(now).date() + timedelta(days=1)
+        decision = self.scheduler.plan(now, tomorrow)
+        slot = decision.slot
+        info: dict[str, Any] = {
+            **decision.to_dict(self.tz),
+            "closed_stale_runs": closed,
+            "skipped_missed_slots": missed,
+        }
+        if slot.status != "planned":
+            return CommandResult(f"already_{slot.status}", info, EXIT_STOP)
+        if slot.dispatched_at is not None:
+            return CommandResult(
+                "already_dispatched",
+                {**info, "message": f"{tomorrow.isoformat()} is already dispatched"},
+                EXIT_STOP,
+            )
+        if decision.delay_minutes <= 0:  # cannot happen for a future date; never dispatch now
+            message = f"slot of {tomorrow.isoformat()} is not in the future: chain refused"
+            return CommandResult("error", {**info, "message": message}, EXIT_ERROR)
+        expected = self._local(now) + timedelta(minutes=decision.delay_minutes)
+        if dry_run:
+            return CommandResult(
+                "dry_run",
+                {
+                    **info,
+                    "expected_start": expected.isoformat(timespec="minutes"),
+                    "message": "dry run: no wait timer set, nothing dispatched",
+                },
+            )
+        if github is None:
+            raise UsageError("chain needs a GitHub scheduler unless dry_run is set")
+        if github.admin is None:
+            return CommandResult(
+                "no_admin_token",
+                {
+                    **info,
+                    "message": "FACTORY_ADMIN_TOKEN is not set: tomorrow is not chained, the "
+                    "daily plan.yml safety net will dispatch it",
+                },
+                EXIT_STOP,
+            )
+        return self._arrange(now, decision, info, expected, github, check_pending=True)
+
+    def _arrange(
+        self,
+        now: datetime,
+        decision: PlanDecision,
+        info: dict[str, Any],
+        expected: datetime,
+        github: GitHubScheduler,
+        *,
+        check_pending: bool,
+    ) -> CommandResult:
+        """Set the wait timer and dispatch ``fire.yml`` for ``decision.slot``, then record it.
+
+        A fire job still waiting on the environment (``waiting``, ``queued``, ``pending``) stops
+        everything before the timer is touched: the timer belongs to the environment, so
+        changing it under a waiting job could move that job's start.
+        """
+        slot = decision.slot
         try:
+            pending = github.pending_fire_runs() if check_pending else []
+            if pending:
+                return CommandResult(
+                    "fire_pending",
+                    {
+                        **info,
+                        "pending_runs": [run.get("id") for run in pending],
+                        "message": "a fire run is already waiting: nothing dispatched, the "
+                        "wait timer is left untouched",
+                    },
+                    EXIT_STOP,
+                )
             receipt = schedule_next(
                 slot,
                 delay_minutes=decision.delay_minutes,
@@ -756,6 +869,32 @@ class ExecutionManager:
         if receipt.wait_timer_minutes is not None:
             payload["expected_start"] = expected.isoformat(timespec="minutes")
         return CommandResult("scheduled", payload)
+
+    # ---------------------------------------------------------------- clean-prs
+
+    def clean_prs(self, *, admin: GhClient | None, dry_run: bool = False) -> CommandResult:
+        """Strip the platform footer from open ``factory/`` pull requests of every project."""
+        if admin is None and not dry_run:
+            return CommandResult(
+                "no_admin_token",
+                {"message": "FACTORY_ADMIN_TOKEN is not set: pull requests left as they are"},
+                EXIT_STOP,
+            )
+        reports = clean_factory_prs(
+            admin or self.gh,
+            [project.repo for project in self.projects],
+            self.settings.github.branch_prefix,
+            dry_run=dry_run,
+        )
+        failed = [report for report in reports if report.error]
+        payload = {
+            "dry_run": dry_run,
+            "cleaned": sum(len(report.cleaned) for report in reports),
+            "repos": [report.to_dict() for report in reports],
+        }
+        if failed:
+            return CommandResult("partial", payload, EXIT_ERROR)
+        return CommandResult("dry_run" if dry_run else "ok", payload)
 
     # --------------------------------------------------------------------- fire
 
@@ -798,6 +937,9 @@ class ExecutionManager:
         run_id = f"{today:%Y%m%d}-{local_now:%H%M}"
 
         if isinstance(routine, DryRunTrigger):
+            if routine.code is not None and slot.status == "planned":
+                # Leave the reason on the slot: the day ends `skipped` with it (never `planned`).
+                self.scheduler.update(today, now, note=routine.code)
             return self._fire_preview(today, slot_time, run_id, routine)
 
         result, payload = self._prepare(now, local_now, run_id)

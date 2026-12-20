@@ -27,8 +27,8 @@ factory never merges anything.
 ```mermaid
 flowchart LR
     subgraph GA["GitHub Actions"]
-        plan["plan.yml, once a day (05:05 UTC)<br/>draw slot, set wait timer, dispatch"]
-        fire["fire.yml, environment factory-slot<br/>waits for the timer (no runner), guards"]
+        plan["plan.yml, safety net (01:17 UTC)<br/>dispatches today only if the chain broke"]
+        fire["fire.yml, environment factory-slot<br/>waits for the timer (no runner), guards,<br/>then chains tomorrow"]
     end
     subgraph ST["state branch"]
         state[("schedule.json<br/>history.json<br/>usage.jsonl<br/>watch.md")]
@@ -44,7 +44,8 @@ flowchart LR
     pr["Pull request<br/>(human review, never auto-merged)"]
 
     plan <-->|sync| state
-    plan -->|dispatch| fire
+    plan -->|dispatch if chain broke| fire
+    fire -->|chain: draw, set timer, dispatch tomorrow| fire
     fire <-->|sync| state
     fire -->|at the slot: POST, beta API| api["Routine API trigger<br/>(claude.ai/code/routines)"]
     api --> master --> next --> brief --> work --> pr
@@ -55,12 +56,16 @@ flowchart LR
 
 One day, end to end:
 
-1. **Plan** (`plan.yml`, no LLM). Once a day at 05:05 UTC (before the window), `schedule` draws the
-   slot, pushes it to the `state` branch, sets the wait timer of the `factory-slot` environment to
-   the minutes left before it, and dispatches `fire.yml`.
+1. **Chain** (last step of the previous `fire.yml`, no LLM). `chain` draws tomorrow's slot,
+   pushes it to the `state` branch, sets the wait timer of the `factory-slot` environment to the
+   minutes left before it, and dispatches tomorrow's `fire.yml`. It runs even when nothing was fired
+   that day. The daily cycle therefore does not depend on the punctuality of a cron.
+   `plan.yml` (once a day, 01:17 UTC) is only the safety net: it does the same for today when today
+   has no `dispatched_at` and no fire run is waiting, which also restarts a broken chain.
 2. **Wait** (GitHub). The `fire` job is held by the environment's wait timer until the slot. It does
    not occupy a runner.
-3. **Fire** (`fire.yml`, no LLM). `fire` applies the guards (kill switch, run already started or
+3. **Fire** (`fire.yml`, no LLM). `clean-prs` first strips the platform footer from open `factory/`
+   pull requests. Then `fire` applies the guards (kill switch, run already started or
    done today, daily limit, mode and budget), reserves the run on the `state` branch, then calls the
    routine's fire endpoint once.
 4. **Select** (`next`, no LLM). Inside the session, the orchestrator applies the guards, reads every
@@ -92,8 +97,10 @@ One day, end to end:
 - **Tested**: bounds, a chi-square uniformity check over 20,000 draws, the gap rule, idempotence,
   catch-up and the DST change (`tests/test_randomizer.py`).
 
-The wait timer is computed when `plan.yml` runs, so the slot is measured from that moment. The
-session start-up time comes on top of the slot.
+The wait timer is computed when `chain` (or the `plan.yml` safety net) runs, so the slot is measured
+from that moment. The session start-up time comes on top of the slot. A day whose slot passed
+without a fire ends `skipped` with a reason (`no_trigger_token` when the routine id or token is
+missing, otherwise `slot_passed_without_fire`), never `planned` forever.
 
 ## Choosing the project and the task
 
@@ -170,7 +177,9 @@ uv run python -m orchestrator record --outcome success --pr-url https://github.c
 | `record --outcome success\|failed\|aborted\|skipped` | ledger, history, schedule, lock, tomorrow's slot | 0, 1 on bad input |
 | `watch [--max-age-hours H]` | release digest, at most 40 lines | 0 |
 | `status` | read-only overview | 0 |
-| `schedule [--dry-run]` | plan workflow: wait timer and dispatch of `fire.yml` | 0, 3 nothing to dispatch, 1 on error |
+| `schedule [--dry-run] [--force]` | plan workflow, safety net: wait timer and dispatch of today's `fire.yml` unless already dispatched or pending | 0, 3 nothing to dispatch, 1 on error |
+| `chain [--dry-run]` | end of `fire.yml`: draw tomorrow's slot, set the wait timer, dispatch tomorrow's `fire.yml` (idempotent) | 0, 3 nothing to chain, 1 on error |
+| `clean-prs [--dry-run]` | remove the platform footer and claude.ai links from open `factory/` pull requests of the 6 projects (REST PATCH, never merges) | 0, 3 no admin token, 1 on error |
 | `fire --date YYYY-MM-DD [--dry-run] [--sync]` | fire workflow: guards, reservation, routine call | 0, 3 nothing to fire, 4 refused, 1 on error |
 | `sync pull\|push` | merge with / publish to the `state` branch | 0, 1 on git errors |
 | `lint-pr FILE` | check pull request sections and attribution | 0 valid, 1 invalid |
@@ -191,10 +200,26 @@ For offline work, set `local_roadmap: path/to/ROADMAP.md` on a project in
 The daily run needs three values. Until they are set, the factory runs in a degraded mode
 described below.
 
-1. **Admin token (wait timer).** Create a fine-grained personal access token limited to this
-   repository, with `Administration: write`. Store it as the repository secret
-   `FACTORY_ADMIN_TOKEN`. It is only used by `plan.yml` to set the wait timer of the
-   `factory-slot` environment.
+1. **Admin token (wait timer and pull request footer).** Create ONE fine-grained personal access
+   token whose repository access lists the 7 repositories (this factory + the 6 projects of
+   `configs/projects.yaml`) and store it as the repository secret `FACTORY_ADMIN_TOKEN`. It is used by
+   `chain` and `plan.yml` to set the wait timer of the `factory-slot` environment, and by `clean-prs`
+   to edit the body of the factory's pull requests. Permissions needed:
+
+   | Permission | Needed on | Why |
+   |---|---|---|
+   | Administration: write | this factory | set the wait timer (`PUT /environments/factory-slot`) |
+   | Pull requests: write | the 6 projects | `clean-prs` (list open PRs, `PATCH` the body) |
+   | Metadata: read | all 7 | added automatically |
+
+   Limitation: a fine-grained token has **one** set of repository permissions that applies to every
+   repository it selects, so a different permission per repository is not possible. The minimal
+   combination is therefore `Administration: write` + `Pull requests: write` on all 7 repositories.
+   The side effect is that the token can also change settings of the 6 project repositories, so keep
+   it as a secret of this repository only, set an expiry date, and never print it. If that is too
+   broad, do not give the token the 6 projects: `clean-prs` then fails on them (reported per
+   repository, the workflows go on) and the footer is removed by hand. The workflows' own
+   `GITHUB_TOKEN` needs no setup (`actions: write` in `fire.yml` and `plan.yml` dispatches workflows).
 2. **Routine trigger token.** On [claude.ai/code/routines](https://claude.ai/code/routines), edit
    the routine that runs `prompts/daily_run.md` on this repository, add an API trigger, generate
    its token and store it as the secret `FACTORY_TRIGGER_TOKEN`. Storing it as a secret of the
@@ -206,8 +231,8 @@ What happens when a value is missing:
 
 | Missing | Behaviour |
 |---|---|
-| `FACTORY_ADMIN_TOKEN` | No wait timer can be set. `trigger.fallback` in `configs/settings.yaml` decides: `dispatch` (default) starts `fire.yml` right away, so the run is not at a random time that day; `skip` does not run that day. A warning is shown either way. |
-| `FACTORY_TRIGGER_TOKEN` or `FACTORY_ROUTINE_ID` | `fire.yml` runs as a dry run: a warning is shown, nothing is sent to the routine endpoint and no session starts. The job still pushes the state. |
+| `FACTORY_ADMIN_TOKEN` | No wait timer can be set and `chain` dispatches nothing (tomorrow would start today). The `plan.yml` safety net then handles each day: `trigger.fallback` in `configs/settings.yaml` decides, `dispatch` (default) starts `fire.yml` right away, so the run is not at a random time that day; `skip` does not run that day. `clean-prs` is skipped. A warning is shown either way. |
+| `FACTORY_TRIGGER_TOKEN` or `FACTORY_ROUTINE_ID` | `fire.yml` runs as a dry run: a warning is shown, nothing is sent to the routine endpoint and no session starts. The slot gets the reason `no_trigger_token` and the day ends `skipped`. The job still pushes the state. |
 | `FACTORY_ENABLED=false` | Kill switch, no commit needed. The guards refuse the run. |
 
 The routine endpoint is `POST https://api.anthropic.com/v1/claude_code/routines/{id}/fire`,
@@ -226,7 +251,7 @@ Runs use the Claude subscription usage limits (Claude Max), not API billing.
 
 | File | Content | Where |
 |---|---|---|
-| `state/schedule.json` | date -> time, status (`planned`, `running`, `done`, `skipped`, `failed`), trigger info | `state` branch |
+| `state/schedule.json` | date -> time, status (`planned`, `running`, `done`, `skipped`, `failed`), `dispatched_at`, skip reason in `note`, trigger info | `state` branch |
 | `state/history.json` | one entry per run (project, task, branch, PR, outcome, duration) | `state` branch |
 | `logs/usage.jsonl` | append-only ledger | `state` branch |
 | `state/watch.md`, `state/watch.json` | release digest and the latest tag per repository | `state` branch |
@@ -246,9 +271,10 @@ orchestrator/        LLM-free core
   budget.py            usage ledger, guards, lease-based run lock
   watch.py             release digest of tracked projects
   brief.py             renders state/brief.md from the role templates
-  execution_manager.py plan / schedule / fire / next / record / status / watch
+  execution_manager.py plan / schedule / chain / fire / next / record / status / watch / clean-prs
   state_sync.py        state branch pull/push with semantic merges
   trigger.py           wait timer and fire.yml dispatch (schedule_next), routine fire call
+  pr_cleanup.py        footer removal on open factory/ pull requests (clean-prs)
   gh.py, storage.py, config.py, cli.py
 agents/              roles (researcher, developer, reviewer) and providers
 prompts/             daily_run.md (master prompt) and the role templates

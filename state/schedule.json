@@ -24,48 +24,62 @@
   "2026-12-15": {
     "catch_up": false,
     "drawn_at": "2026-12-14T11:12:34+00:00",
-    "status": "planned",
+    "note": "slot_passed_without_fire",
+    "status": "skipped",
     "time": "17:38",
-    "updated_at": "2026-12-14T11:12:34+00:00"
+    "updated_at": "2026-12-21T07:16:38+00:00"
   },
   "2026-12-16": {
     "catch_up": false,
     "dispatched_at": "2026-12-16T15:54:25+00:00",
     "drawn_at": "2026-12-16T01:00:29+00:00",
-    "status": "planned",
+    "note": "slot_passed_without_fire",
+    "status": "skipped",
     "time": "13:03",
-    "updated_at": "2026-12-16T15:54:25+00:00"
+    "updated_at": "2026-12-21T07:16:38+00:00"
   },
   "2026-12-17": {
     "catch_up": false,
     "dispatched_at": "2026-12-17T11:34:44+00:00",
     "drawn_at": "2026-12-17T11:34:44+00:00",
-    "status": "planned",
+    "note": "slot_passed_without_fire",
+    "status": "skipped",
     "time": "15:17",
-    "updated_at": "2026-12-17T11:34:44+00:00"
+    "updated_at": "2026-12-21T07:16:38+00:00"
   },
   "2026-12-18": {
     "catch_up": false,
     "dispatched_at": "2026-12-18T11:07:50+00:00",
     "drawn_at": "2026-12-18T11:07:50+00:00",
-    "status": "planned",
+    "note": "slot_passed_without_fire",
+    "status": "skipped",
     "time": "17:50",
-    "updated_at": "2026-12-18T11:07:50+00:00"
+    "updated_at": "2026-12-21T07:16:38+00:00"
   },
   "2026-12-19": {
     "catch_up": false,
     "dispatched_at": "2026-12-19T10:37:41+00:00",
     "drawn_at": "2026-12-19T10:37:41+00:00",
-    "status": "planned",
+    "note": "slot_passed_without_fire",
+    "status": "skipped",
     "time": "11:38",
-    "updated_at": "2026-12-19T10:37:41+00:00"
+    "updated_at": "2026-12-21T07:16:38+00:00"
   },
   "2026-12-20": {
     "catch_up": false,
     "dispatched_at": "2026-12-20T10:43:00+00:00",
     "drawn_at": "2026-12-20T10:43:00+00:00",
-    "status": "planned",
+    "note": "slot_passed_without_fire",
+    "status": "skipped",
     "time": "15:45",
-    "updated_at": "2026-12-20T10:43:00+00:00"
+    "updated_at": "2026-12-21T07:16:38+00:00"
+  },
+  "2026-12-21": {
+    "catch_up": false,
+    "dispatched_at": "2026-12-21T07:16:38+00:00",
+    "drawn_at": "2026-12-21T07:16:38+00:00",
+    "status": "planned",
+    "time": "17:49",
+    "updated_at": "2026-12-21T07:16:38+00:00"
   }
 }

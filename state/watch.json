@@ -1,15 +1,15 @@
 {
-  "generated_at": "2026-12-21T07:16:32+00:00",
+  "generated_at": "2026-12-22T07:33:43+00:00",
   "latest": {
-    "anthropics/claude-code": "v2.1.353",
+    "anthropics/claude-code": "v2.1.355",
     "explodinggradients/ragas": "v0.4.4",
     "huggingface/transformers": "v5.27.1",
     "langchain-ai/langgraph": "1.3.5",
     "modelcontextprotocol/modelcontextprotocol": "2026-07-28",
-    "modelcontextprotocol/python-sdk": "v2.4.0",
+    "modelcontextprotocol/python-sdk": "v2.4.1",
     "ollama/ollama": "v0.40.25",
     "pydantic/pydantic-ai": "clai2-bleeding",
-    "qdrant/qdrant": "v1.20.4",
+    "qdrant/qdrant": "v1.21.0",
     "rdkit/rdkit": "Release_2026_09_3",
     "run-llama/llama_index": "v0.14.26",
     "vllm-project/vllm": "v0.35.0"

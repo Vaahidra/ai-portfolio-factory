@@ -88,13 +88,12 @@
     "claimed_at": "2026-12-22T08:54:49+00:00",
     "dispatched_at": "2026-12-22T07:33:50+00:00",
     "drawn_at": "2026-12-21T07:17:01+00:00",
-    "note": "no_trigger_token",
     "project": "llm-evaluation-benchmark",
     "run_id": "20261222-0954",
-    "status": "running",
+    "status": "done",
     "task": "Async runner with bounded concurrency and a per-provider rate limit",
     "time": "09:54",
-    "updated_at": "2026-12-22T08:54:49+00:00"
+    "updated_at": "2026-12-22T08:57:07+00:00"
   },
   "2026-12-23": {
     "catch_up": false,

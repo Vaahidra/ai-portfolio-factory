@@ -22,5 +22,17 @@
     "run_id": "20261214-1210",
     "task": "Add a `docker-compose.yml` for Qdrant and a CI integration job that indexes the bundled corpus against a real server",
     "task_slug": "add-a-docker-compose-yml-for-qdrant-and-a-ci"
+  },
+  {
+    "branch": "factory/2026-12-22-async-runner-with-bounded-concurrency-and-a-per",
+    "date": "2026-12-22",
+    "duration_s": 138.2,
+    "outcome": "success",
+    "pr_url": "https://github.com/Vaahidra/llm-evaluation-benchmark/pull/1",
+    "project": "llm-evaluation-benchmark",
+    "recorded_at": "2026-12-22T08:57:07+00:00",
+    "run_id": "20261222-0954",
+    "task": "Async runner with bounded concurrency and a per-provider rate limit",
+    "task_slug": "async-runner-with-bounded-concurrency-and-a-per"
   }
 ]

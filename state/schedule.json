@@ -109,15 +109,16 @@
     "dispatched_at": "2026-12-24T07:27:06+00:00",
     "drawn_at": "2026-12-23T07:16:51+00:00",
     "note": "no_trigger_token",
-    "status": "planned",
+    "status": "skipped",
     "time": "17:38",
-    "updated_at": "2026-12-24T07:27:27+00:00"
+    "updated_at": "2026-12-25T07:40:22+00:00"
   },
   "2026-12-25": {
     "catch_up": false,
+    "dispatched_at": "2026-12-25T07:40:22+00:00",
     "drawn_at": "2026-12-24T07:27:34+00:00",
     "status": "planned",
     "time": "09:44",
-    "updated_at": "2026-12-24T07:27:34+00:00"
+    "updated_at": "2026-12-25T07:40:22+00:00"
   }
 }

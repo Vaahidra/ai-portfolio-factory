@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-25T07:40:19+00:00",
+  "generated_at": "2026-12-26T07:17:34+00:00",
   "latest": {
     "anthropics/claude-code": "v2.1.358",
     "explodinggradients/ragas": "v0.4.4",
@@ -12,6 +12,6 @@
     "qdrant/qdrant": "v1.21.0",
     "rdkit/rdkit": "Release_2026_09_3",
     "run-llama/llama_index": "v0.14.26",
-    "vllm-project/vllm": "v0.35.0"
+    "vllm-project/vllm": "v0.36.0"
   }
 }

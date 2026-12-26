@@ -126,8 +126,16 @@
     "catch_up": false,
     "dispatched_at": "2026-12-26T07:17:39+00:00",
     "drawn_at": "2026-12-25T07:40:45+00:00",
+    "note": "no_trigger_token",
     "status": "planned",
     "time": "11:19",
-    "updated_at": "2026-12-26T07:17:39+00:00"
+    "updated_at": "2026-12-26T07:17:58+00:00"
+  },
+  "2026-12-27": {
+    "catch_up": false,
+    "drawn_at": "2026-12-26T07:18:04+00:00",
+    "status": "planned",
+    "time": "08:56",
+    "updated_at": "2026-12-26T07:18:04+00:00"
   }
 }

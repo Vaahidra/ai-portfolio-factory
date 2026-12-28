@@ -1,4 +1,4 @@
-# Tech watch - 2026-12-27
+# Tech watch - 2026-12-28
 
 Latest releases of tracked projects, collected without any LLM. Use only what matters for today's task.
 

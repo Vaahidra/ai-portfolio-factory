@@ -189,8 +189,16 @@
     "catch_up": false,
     "dispatched_at": "2027-01-02T07:45:09+00:00",
     "drawn_at": "2027-01-01T08:20:32+00:00",
+    "note": "no_trigger_token",
     "status": "planned",
     "time": "14:24",
-    "updated_at": "2027-01-02T07:45:09+00:00"
+    "updated_at": "2027-01-02T07:45:24+00:00"
+  },
+  "2027-01-03": {
+    "catch_up": false,
+    "drawn_at": "2027-01-02T07:45:27+00:00",
+    "status": "planned",
+    "time": "10:37",
+    "updated_at": "2027-01-02T07:45:27+00:00"
   }
 }

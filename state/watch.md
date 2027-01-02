@@ -1,4 +1,4 @@
-# Tech watch - 2027-01-01
+# Tech watch - 2027-01-02
 
 Latest releases of tracked projects, collected without any LLM. Use only what matters for today's task.
 
@@ -14,5 +14,8 @@ Latest releases of tracked projects, collected without any LLM. Use only what ma
 | ollama/ollama | v0.40.26 | 2026-12-24 | v0.40.25, v0.40.24 |
 | huggingface/transformers | v5.27.1 | 2026-12-11 | v5.27.0, v5.26.0 |
 | explodinggradients/ragas | v0.4.4 | 2026-11-14 | v0.4.4rc1, v0.4.3 |
-| rdkit/rdkit | Release_2026_09_3 | 2026-11-26 | Release_2026_09_2, Release_2026_09_1 |
+| rdkit/rdkit | Release_2026_09_4 (new) | 2027-01-01 | Release_2026_09_3, Release_2026_09_2 |
 | pydantic/pydantic-ai | clai2-bleeding (pre) | 2026-10-06 | v2.85.0, v2.84.0 |
+
+## New since last digest
+- rdkit/rdkit Release_2026_09_4: (Changes relative to Release2026.09.3) <https://github.com/rdkit/rdkit/releases/tag/Release_2026_09_4>

@@ -1,5 +1,5 @@
 {
-  "generated_at": "2027-01-01T08:20:09+00:00",
+  "generated_at": "2027-01-02T07:45:04+00:00",
   "latest": {
     "anthropics/claude-code": "v2.1.358",
     "explodinggradients/ragas": "v0.4.4",
@@ -10,7 +10,7 @@
     "ollama/ollama": "v0.40.26",
     "pydantic/pydantic-ai": "clai2-bleeding",
     "qdrant/qdrant": "v1.21.0",
-    "rdkit/rdkit": "Release_2026_09_3",
+    "rdkit/rdkit": "Release_2026_09_4",
     "run-llama/llama_index": "v0.14.26",
     "vllm-project/vllm": "v0.36.0"
   }
